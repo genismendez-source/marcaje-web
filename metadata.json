@@ -1,0 +1,6 @@
+{
+  "name": "ACE Control Horario Móvil",
+  "description": "Aplicación móvil para Android 16 compatible con Control Horario Legal ACE v3 para marcajes firmados con Ed25519 y consulta de jornadas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

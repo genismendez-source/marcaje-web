@@ -1,0 +1,707 @@
+import React, {useEffect, useMemo, useState} from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Coffee,
+  Eye,
+  EyeOff,
+  LogIn,
+  LogOut,
+  Play,
+  ShieldCheck,
+  Unlock,
+} from 'lucide-react';
+import {
+  claveEmpleado,
+  construirFilas,
+  dateKeyFromDate,
+  estadoEmpleado,
+  fmtHm,
+  separarClaveEmpleado,
+} from '../ace/shifts';
+import {formatFechaEs, formatHoraEs, verificarClaveEmpleado} from '../ace/crypto';
+import type {
+  CloudConfig,
+  CorreccionV3,
+  Empleado,
+  Empresa,
+  RegistroV3,
+  TipoRegistro,
+} from '../ace/types';
+
+interface ClockingViewProps {
+  cloudCfg: CloudConfig;
+  empresas: Empresa[];
+  empleados: Record<string, Empleado>;
+  registros: RegistroV3[];
+  correcciones: CorreccionV3[];
+  esModoJefe: boolean;
+  bloqueadoParaEmpleado: boolean;
+  empleadoFijo: string;
+  dispositivoEnrolado: boolean;
+  pendientesSubir: number;
+  ultimoErrorSubida: string;
+  sincronizando: boolean;
+  onSincronizar: () => Promise<void>;
+  onCambiarEmpresa: (cod: string) => void;
+  onRegistrarMarcaje: (
+    empKey: string,
+    tipo: TipoRegistro,
+  ) => {ok: true; registro: RegistroV3} | {ok: false; error: string};
+  onGoToCloud: () => void;
+  onEmpleadoAutenticado: (empKey: string) => void;
+}
+
+const SEGUNDOS_VISIBLES_RGPD = 20;
+
+export const ClockingView: React.FC<ClockingViewProps> = ({
+  cloudCfg,
+  empresas,
+  empleados,
+  registros,
+  correcciones,
+  esModoJefe,
+  bloqueadoParaEmpleado,
+  empleadoFijo,
+  dispositivoEnrolado,
+  pendientesSubir,
+  ultimoErrorSubida,
+  sincronizando,
+  onSincronizar,
+  onCambiarEmpresa,
+  onRegistrarMarcaje,
+  onGoToCloud,
+  onEmpleadoAutenticado,
+}) => {
+  const [ahora, setAhora] = useState(() => new Date());
+  const [numLocal, setNumLocal] = useState('001');
+  const [clave, setClave] = useState('');
+  const [verClave, setVerClave] = useState(false);
+  const [desbloqueadoKey, setDesbloqueadoKey] = useState<string | null>(null);
+  const [segundosRestantes, setSegundosRestantes] = useState(0);
+  const [feedback, setFeedback] = useState<{
+    tipo: 'ok' | 'error' | 'aviso';
+    titulo: string;
+    detalle: string;
+  } | null>(null);
+  const [ultimoReciboUuid, setUltimoReciboUuid] = useState<string | null>(null);
+
+  const ultimoRecibo = useMemo(
+    () => (ultimoReciboUuid ? registros.find((r) => r.evento_uuid === ultimoReciboUuid) ?? null : null),
+    [ultimoReciboUuid, registros],
+  );
+
+  useEffect(() => {
+    const id = window.setInterval(() => setAhora(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // RGPD auto-hide employee details after 20s (matches hora20_12_gem4.py)
+  useEffect(() => {
+    if (!desbloqueadoKey) return;
+    const id = window.setInterval(() => {
+      setSegundosRestantes((prev) => {
+        if (prev <= 1) {
+          setDesbloqueadoKey(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [desbloqueadoKey]);
+
+  const empresasActivas = useMemo(
+    () => empresas.filter((e) => e.activa && !e.eliminada),
+    [empresas],
+  );
+
+  const fijoParts = useMemo(
+    () => (empleadoFijo ? separarClaveEmpleado(empleadoFijo) : null),
+    [empleadoFijo],
+  );
+
+  const empresaCodigoActual = useMemo(() => {
+    if (fijoParts) return fijoParts[0];
+    if (empresasActivas.some((e) => e.codigo === cloudCfg.empresaActiva)) {
+      return cloudCfg.empresaActiva;
+    }
+    if (empresasActivas.length > 0) return empresasActivas[0].codigo;
+    return cloudCfg.empresaActiva || (cloudCfg.claveId && !esModoJefe ? cloudCfg.claveId : '001');
+  }, [fijoParts, empresasActivas, cloudCfg.empresaActiva, cloudCfg.claveId, esModoJefe]);
+
+  const numLocalEfectivo = fijoParts ? fijoParts[1] : numLocal;
+
+  const empresaActualObj = useMemo(
+    () => empresas.find((e) => e.codigo === empresaCodigoActual) ?? null,
+    [empresas, empresaCodigoActual],
+  );
+
+  const empKeyActual = claveEmpleado(empresaCodigoActual, numLocalEfectivo);
+  const empleadoActual = empleados[empKeyActual] ?? null;
+  const datosDesbloqueados = Boolean(desbloqueadoKey && desbloqueadoKey === empKeyActual && empleadoActual);
+
+  const estadoActual = useMemo(() => {
+    if (!datosDesbloqueados) return null;
+    return estadoEmpleado(registros, correcciones, empKeyActual, ahora.getTime());
+  }, [datosDesbloqueados, registros, correcciones, empKeyActual, ahora]);
+
+  const horasHoy = useMemo(() => {
+    if (!datosDesbloqueados) return null;
+    const hoyKey = dateKeyFromDate(ahora);
+    const filas = construirFilas({
+      registros,
+      correcciones,
+      empleados,
+      numFiltro: empKeyActual,
+      pausaComputa: cloudCfg.pausaComputaComoTrabajo,
+      ahoraMs: ahora.getTime(),
+    });
+    const relevantes = filas.filter((f) => f.dateKey === hoyKey || f.en_curso);
+    const total = relevantes.reduce((acc, f) => acc + f.trabajo_s, 0);
+    return {
+      total_s: total,
+      enCurso: relevantes.some((f) => f.en_curso),
+    };
+  }, [datosDesbloqueados, ahora, registros, correcciones, empleados, empKeyActual, cloudCfg.pausaComputaComoTrabajo]);
+
+  const validarAcceso = (): {ok: boolean; key: string} => {
+    setFeedback(null);
+    if (!numLocalEfectivo.trim()) {
+      setFeedback({
+        tipo: 'aviso',
+        titulo: 'Número de empleado requerido',
+        detalle: 'Introduce tu número de empleado antes de continuar.',
+      });
+      return {ok: false, key: ''};
+    }
+    if (!empleadoActual) {
+      setFeedback({
+        tipo: 'error',
+        titulo: `Empleado ${empKeyActual} no encontrado`,
+        detalle:
+          Object.keys(empleados).length === 0
+            ? bloqueadoParaEmpleado
+              ? 'No hay empleados sincronizados en este dispositivo. Avisa al administrador.'
+              : 'Aún no hay empleados descargados. Configura y sincroniza la nube en la pestaña Nube y APK.'
+            : `Comprueba la empresa (${empresaCodigoActual}) y tu número de empleado.`,
+      });
+      return {ok: false, key: ''};
+    }
+    if (!empleadoActual.activo) {
+      setFeedback({
+        tipo: 'error',
+        titulo: 'Empleado de baja',
+        detalle: 'Este código de empleado figura inactivo y no puede registrar fichajes.',
+      });
+      return {ok: false, key: ''};
+    }
+    if (!clave.trim()) {
+      setFeedback({
+        tipo: 'aviso',
+        titulo: 'Clave de usuario requerida',
+        detalle: 'Introduce tu clave personal para verificar tu identidad.',
+      });
+      return {ok: false, key: ''};
+    }
+    if (!verificarClaveEmpleado(clave.trim(), empleadoActual.clave)) {
+      setClave('');
+      setDesbloqueadoKey(null);
+      setFeedback({
+        tipo: 'error',
+        titulo: 'Clave incorrecta',
+        detalle: 'La clave introducida no coincide con la registrada en ACE.',
+      });
+      return {ok: false, key: ''};
+    }
+    setDesbloqueadoKey(empKeyActual);
+    setSegundosRestantes(SEGUNDOS_VISIBLES_RGPD);
+    onEmpleadoAutenticado(empKeyActual);
+    return {ok: true, key: empKeyActual};
+  };
+
+  const handleDesbloquear = (e: React.FormEvent) => {
+    e.preventDefault();
+    validarAcceso();
+  };
+
+  const handleFichar = (tipo: TipoRegistro) => {
+    if (esModoJefe) {
+      setFeedback({
+        tipo: 'aviso',
+        titulo: 'Modo consulta (JEFE)',
+        detalle: 'El perfil __JEFE__ es de solo lectura y no permite registrar fichajes.',
+      });
+      return;
+    }
+    const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : validarAcceso();
+    if (!acceso.ok) return;
+
+    const res = onRegistrarMarcaje(acceso.key, tipo);
+    if (!res.ok) {
+      setFeedback({
+        tipo: 'error',
+        titulo: 'No se pudo registrar el marcaje',
+        detalle: res.error,
+      });
+      return;
+    }
+    setUltimoReciboUuid(res.registro.evento_uuid);
+    setClave('');
+    setDesbloqueadoKey(null);
+    setSegundosRestantes(0);
+    setFeedback({
+      tipo: dispositivoEnrolado ? 'ok' : 'aviso',
+      titulo: dispositivoEnrolado
+        ? `Marcaje guardado: ${tipo}`
+        : `Marcaje guardado en local: ${tipo} (pendiente de enrolar dispositivo)`,
+      detalle: dispositivoEnrolado
+        ? `Sellado a las ${res.registro.hora} · Secuencia #${res.registro.seq} · Sincronizando con Supabase…`
+        : bloqueadoParaEmpleado
+          ? `Sellado a las ${res.registro.hora} · Secuencia #${res.registro.seq}. Guardado en el dispositivo a la espera de autorización del administrador.`
+          : `Sellado a las ${res.registro.hora} · Secuencia #${res.registro.seq}. Registra este dispositivo en _ace_dispositivos (pestaña Nube y APK) para que aparezca en Windows.`,
+    });
+  };
+
+  const puedeEntrada = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'FUERA');
+  const puedeInicioPausa =
+    !esModoJefe &&
+    (!datosDesbloqueados ||
+      (estadoActual?.estado === 'DENTRO' && !estadoActual.pausaCompletada));
+  const puedeFinPausa = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'PAUSA');
+  const puedeSalida = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'DENTRO');
+
+  const fechaLarga = useMemo(
+    () =>
+      new Intl.DateTimeFormat('es-ES', {
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      }).format(ahora),
+    [ahora],
+  );
+
+  const sinEmpleadosCargados = Object.keys(empleados).length === 0;
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Primary Clocking Column */}
+      <section className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-5 sm:p-6">
+        {/* Live Clock Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5 border-b border-slate-100">
+          <div className="flex items-center gap-3.5 min-w-0">
+            {empresaActualObj?.icono_png_b64 ? (
+              <img
+                src={`data:image/png;base64,${empresaActualObj.icono_png_b64}`}
+                alt={empresaActualObj.nombre}
+                className="w-12 h-12 rounded-xl object-contain bg-slate-50 border border-slate-200 p-1 shrink-0"
+              />
+            ) : (
+              <div className="w-12 h-12 rounded-xl bg-[#0F3D6E] text-white flex items-center justify-center shrink-0">
+                <Clock className="w-6 h-6" />
+              </div>
+            )}
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-bold text-slate-900 truncate">
+                {empresaActualObj?.nombre || `Empresa ${empresaCodigoActual}`}
+              </h1>
+              <p className="text-xs text-slate-500 capitalize truncate">
+                {fechaLarga} · {formatFechaEs(ahora)}
+              </p>
+            </div>
+          </div>
+
+          <div className="sm:text-right">
+            <div className="font-mono text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 tabular-nums">
+              {formatHoraEs(ahora)}
+            </div>
+            <p className="text-xs text-slate-500">Hora local del dispositivo</p>
+          </div>
+        </div>
+
+        {/* Cloud not yet configured guidance */}
+        {sinEmpleadosCargados && (
+          <div className="mt-5 rounded-xl bg-amber-50 border border-amber-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-amber-950">
+                {bloqueadoParaEmpleado
+                  ? 'Dispositivo sin sincronizar'
+                  : 'Conecta tu nube ACE para descargar empleados'}
+              </p>
+              <p className="text-xs text-amber-800">
+                {bloqueadoParaEmpleado
+                  ? 'Avisa al administrador para completar la conexión inicial de este dispositivo.'
+                  : 'Importa tu archivo cloud_secreto.json o introduce clave_id y secreto en la pestaña Nube y APK.'}
+              </p>
+            </div>
+            {!bloqueadoParaEmpleado && (
+              <button
+                type="button"
+                onClick={onGoToCloud}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Configurar nube
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Device not enrolled or pending upload error guidance */}
+        {!sinEmpleadosCargados && !esModoJefe && (!dispositivoEnrolado || pendientesSubir > 0 || ultimoErrorSubida) && (
+          <div className="mt-5 rounded-xl bg-amber-50 border border-amber-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-sm font-semibold text-amber-950">
+                {!dispositivoEnrolado
+                  ? bloqueadoParaEmpleado
+                    ? 'Dispositivo pendiente de autorización por el administrador'
+                    : 'Dispositivo pendiente de autorizar en Supabase (_ace_dispositivos)'
+                  : `${pendientesSubir} marcaje(s) pendiente(s) de subir a la nube`}
+              </p>
+              <p className="text-xs text-amber-900 break-words">
+                {bloqueadoParaEmpleado
+                  ? !dispositivoEnrolado
+                    ? 'Tus fichajes quedan guardados y firmados en este dispositivo y se enviarán en cuanto el administrador autorice el terminal.'
+                    : 'Se reintentará la subida automáticamente al recuperar conexión.'
+                  : ultimoErrorSubida
+                    ? `Servidor: ${ultimoErrorSubida}`
+                    : 'Los fichajes quedan guardados y firmados en este dispositivo, pero no aparecerán en ACE Windows hasta enrolar este equipo como tipo MOVIL en _ace_dispositivos.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {pendientesSubir > 0 && (
+                <button
+                  type="button"
+                  disabled={sincronizando}
+                  onClick={() => void onSincronizar()}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-amber-400 bg-white text-amber-950 text-xs font-semibold hover:bg-amber-100 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {sincronizando ? 'Subiendo…' : 'Reintentar subida'}
+                </button>
+              )}
+              {!bloqueadoParaEmpleado && (
+                <button
+                  type="button"
+                  onClick={onGoToCloud}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Ver código
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {esModoJefe && (
+          <div className="mt-5 rounded-xl bg-sky-50 border border-sky-200 p-4">
+            <p className="text-sm font-semibold text-sky-950">
+              Modo consulta (__JEFE__) activo
+            </p>
+            <p className="text-xs text-sky-800 mt-0.5">
+              Este perfil es de solo lectura: los marcajes están deshabilitados, pero puedes consultar todas las jornadas en la pestaña Consultar.
+            </p>
+          </div>
+        )}
+
+        {/* Identification Form */}
+        <form onSubmit={handleDesbloquear} className="mt-5 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div className="sm:col-span-5">
+              <label htmlFor="select-empresa" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Empresa
+              </label>
+              <select
+                id="select-empresa"
+                value={empresaCodigoActual}
+                disabled={Boolean(fijoParts)}
+                onChange={(e) => {
+                  onCambiarEmpresa(e.target.value);
+                  setDesbloqueadoKey(null);
+                  setClave('');
+                }}
+                className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-medium text-slate-900 focus:border-[#0F3D6E] focus:outline-none focus:ring-2 focus:ring-[#0F3D6E]/20 disabled:bg-slate-100 disabled:text-slate-600"
+              >
+                {empresasActivas.length > 0 ? (
+                  empresasActivas.map((emp) => (
+                    <option key={emp.codigo} value={emp.codigo}>
+                      {emp.codigo} - {emp.nombre}
+                    </option>
+                  ))
+                ) : (
+                  <option value={empresaCodigoActual}>
+                    {empresaCodigoActual} - Empresa {empresaCodigoActual}
+                  </option>
+                )}
+              </select>
+            </div>
+
+            <div className="sm:col-span-3">
+              <label htmlFor="input-num-emp" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Nº Empleado
+              </label>
+              <input
+                id="input-num-emp"
+                type="text"
+                inputMode="text"
+                autoComplete="username"
+                value={numLocalEfectivo}
+                readOnly={Boolean(fijoParts)}
+                onChange={(e) => {
+                  if (fijoParts) return;
+                  setNumLocal(e.target.value);
+                  setDesbloqueadoKey(null);
+                  setClave('');
+                }}
+                placeholder="001"
+                className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-center font-mono text-base font-semibold text-slate-900 focus:border-[#0F3D6E] focus:outline-none focus:ring-2 focus:ring-[#0F3D6E]/20 read-only:bg-slate-100 read-only:text-slate-600"
+              />
+            </div>
+
+            <div className="sm:col-span-4">
+              <label htmlFor="input-clave-emp" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Clave de usuario
+              </label>
+              <div className="relative flex items-center">
+                <input
+                  id="input-clave-emp"
+                  type={verClave ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  maxLength={15}
+                  value={clave}
+                  onChange={(e) => setClave(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-white pl-3.5 pr-11 text-sm font-medium text-slate-900 focus:border-[#0F3D6E] focus:outline-none focus:ring-2 focus:ring-[#0F3D6E]/20"
+                />
+                <button
+                  type="button"
+                  onClick={() => setVerClave((v) => !v)}
+                  aria-label={verClave ? 'Ocultar clave' : 'Mostrar clave'}
+                  className="absolute right-1 min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 cursor-pointer"
+                >
+                  {verClave ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <p className="text-xs text-slate-500">
+              {datosDesbloqueados
+                ? `Identidad verificada · ocultando datos en ${segundosRestantes}s`
+                : 'Introduce tu clave para consultar estado o pulsa directamente el marcaje.'}
+            </p>
+            <button
+              type="submit"
+              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Unlock className="w-3.5 h-3.5" />
+              <span>Ver estado</span>
+            </button>
+          </div>
+        </form>
+
+        {/* Feedback alert */}
+        {feedback && (
+          <div
+            role="status"
+            className={`mt-4 rounded-xl border p-3.5 flex items-start gap-3 ${
+              feedback.tipo === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : feedback.tipo === 'aviso'
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : 'bg-rose-50 border-rose-200 text-rose-950'
+            }`}
+          >
+            {feedback.tipo === 'ok' ? (
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  feedback.tipo === 'aviso' ? 'text-amber-700' : 'text-rose-700'
+                }`}
+              />
+            )}
+            <div className="text-sm min-w-0">
+              <p className="font-semibold">{feedback.titulo}</p>
+              <p className="text-xs opacity-90 mt-0.5 break-words">{feedback.detalle}</p>
+            </div>
+          </div>
+        )}
+
+        {/* Primary Thumb-Zone Clocking Controls */}
+        <div className="mt-6 pt-5 border-t border-slate-100">
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              disabled={!puedeEntrada}
+              onClick={() => handleFichar('ENTRADA')}
+              className="min-h-[60px] rounded-xl bg-emerald-700 text-white px-4 py-3.5 text-sm sm:text-base font-bold flex items-center justify-center gap-2 hover:bg-emerald-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
+            >
+              <LogIn className="w-5 h-5 shrink-0" />
+              <span className="whitespace-nowrap">Fichar Entrada</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!puedeSalida}
+              onClick={() => handleFichar('SALIDA')}
+              className="min-h-[60px] rounded-xl bg-rose-700 text-white px-4 py-3.5 text-sm sm:text-base font-bold flex items-center justify-center gap-2 hover:bg-rose-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
+            >
+              <LogOut className="w-5 h-5 shrink-0" />
+              <span className="whitespace-nowrap">Fichar Salida</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!puedeInicioPausa}
+              onClick={() => handleFichar('INICIO PAUSA')}
+              className="min-h-[52px] rounded-xl bg-amber-600 text-white px-4 py-3 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-amber-700 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
+            >
+              <Coffee className="w-4 h-4 shrink-0" />
+              <span className="whitespace-nowrap">Inicio Pausa</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!puedeFinPausa}
+              onClick={() => handleFichar('FIN PAUSA')}
+              className="min-h-[52px] rounded-xl bg-sky-700 text-white px-4 py-3 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-sky-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
+            >
+              <Play className="w-4 h-4 shrink-0" />
+              <span className="whitespace-nowrap">Fin Pausa</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Secondary Details & Cryptographic Receipt Column */}
+      <aside className="lg:col-span-5 space-y-5">
+        {/* Unlocked Worker Summary (RGPD Protected) */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5">
+          <h2 className="text-sm font-bold text-slate-900">Datos del trabajador</h2>
+          {datosDesbloqueados && empleadoActual ? (
+            <div className="mt-3 space-y-3">
+              <div>
+                <p className="text-base font-bold text-slate-900">{empleadoActual.nombre}</p>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {empleadoActual.departamento || 'Sin departamento'} · Jornada {empleadoActual.jornada} · Código{' '}
+                  <span className="font-mono">{empKeyActual}</span>
+                </p>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 grid grid-cols-2 gap-4">
+                <div>
+                  <p className="text-xs text-slate-500">Estado actual</p>
+                  <p
+                    className={`text-sm font-bold mt-0.5 ${
+                      estadoActual?.estado === 'DENTRO'
+                        ? 'text-emerald-700'
+                        : estadoActual?.estado === 'PAUSA'
+                          ? 'text-amber-700'
+                          : estadoActual?.estado === 'CADUCADA'
+                            ? 'text-rose-700'
+                            : 'text-slate-700'
+                    }`}
+                  >
+                    {estadoActual?.estado === 'DENTRO'
+                      ? estadoActual.pausaCompletada
+                        ? 'Trabajando (pausa hecha)'
+                        : 'Trabajando'
+                      : estadoActual?.estado === 'PAUSA'
+                        ? 'En pausa'
+                        : estadoActual?.estado === 'CADUCADA'
+                          ? 'Jornada sin cerrar'
+                          : 'Fuera de jornada'}
+                  </p>
+                </div>
+
+                <div>
+                  <p className="text-xs text-slate-500">Acumulado hoy</p>
+                  <p className="font-mono text-sm font-bold text-slate-900 tabular-nums mt-0.5">
+                    {horasHoy ? fmtHm(horasHoy.total_s) : '0h 0m'}
+                    {horasHoy?.enCurso ? ' · en curso' : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                <span>
+                  Mañana:{' '}
+                  <strong className="font-mono text-slate-800">
+                    {empleadoActual.horario_manana || '—'}
+                  </strong>
+                </span>
+                <span>
+                  Tarde:{' '}
+                  <strong className="font-mono text-slate-800">
+                    {empleadoActual.horario_tarde || '—'}
+                  </strong>
+                </span>
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-xs text-slate-500 leading-relaxed">
+              Por privacidad (RGPD), el nombre, horario y estado actual permanecen ocultos hasta validar la clave personal del trabajador.
+            </p>
+          )}
+        </section>
+
+        {/* Latest Cryptographic Receipt */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#0F3D6E]" />
+            <h2 className="text-sm font-bold text-slate-900">Último justificante sellado</h2>
+          </div>
+
+          {ultimoRecibo ? (
+            <dl className="mt-3 space-y-2 text-xs">
+              <div className="flex justify-between gap-3 py-1.5 border-b border-slate-100">
+                <dt className="text-slate-500">Operación</dt>
+                <dd className="font-semibold text-slate-900">
+                  {ultimoRecibo.tipo_registro} · {ultimoRecibo.fecha} {ultimoRecibo.hora}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3 py-1.5 border-b border-slate-100">
+                <dt className="text-slate-500">Trabajador</dt>
+                <dd className="font-medium text-slate-900 truncate">
+                  {ultimoRecibo.num_empleado} · {ultimoRecibo.nombre_apellidos}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3 py-1.5 border-b border-slate-100">
+                <dt className="text-slate-500">Cadena local</dt>
+                <dd className="font-mono text-slate-800 tabular-nums">
+                  seq #{ultimoRecibo.seq} · v3 Ed25519
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3 py-1.5 border-b border-slate-100">
+                <dt className="text-slate-500">Hash SHA-256</dt>
+                <dd className="font-mono text-slate-800">{ultimoRecibo.hash_evento.slice(0, 20)}…</dd>
+              </div>
+              <div className="flex justify-between gap-3 py-1">
+                <dt className="text-slate-500">Sincronización</dt>
+                <dd
+                  className={`font-semibold text-right ${
+                    ultimoRecibo.subido ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {ultimoRecibo.subido
+                    ? 'Subido a Supabase (visible en Windows al sincronizar)'
+                    : !dispositivoEnrolado
+                      ? 'En cola local · falta enrolar en _ace_dispositivos'
+                      : sincronizando
+                        ? 'Subiendo a Supabase…'
+                        : 'En cola local (pendiente de subir)'}
+                </dd>
+              </div>
+            </dl>
+          ) : (
+            <p className="mt-2 text-xs text-slate-500 leading-relaxed">
+              Cada marcaje queda encadenado por dispositivo y firmado con clave privada Ed25519 compatible con el verificador de escritorio ACE v3.
+            </p>
+          )}
+        </section>
+      </aside>
+    </div>
+  );
+};

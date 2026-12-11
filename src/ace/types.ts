@@ -1,0 +1,202 @@
+export type TipoRegistro = 'ENTRADA' | 'INICIO PAUSA' | 'FIN PAUSA' | 'SALIDA';
+
+export type EstadoEmpleado = 'FUERA' | 'DENTRO' | 'PAUSA' | 'CADUCADA';
+
+export const TIPOS_VALIDOS: readonly TipoRegistro[] = [
+  'ENTRADA',
+  'INICIO PAUSA',
+  'FIN PAUSA',
+  'SALIDA',
+] as const;
+
+export const TRANSICIONES: Record<'FUERA' | 'DENTRO' | 'PAUSA', readonly TipoRegistro[]> = {
+  FUERA: ['ENTRADA'],
+  DENTRO: ['INICIO PAUSA', 'SALIDA'],
+  PAUSA: ['FIN PAUSA'],
+};
+
+export const ESTADO_TRAS: Record<TipoRegistro, 'DENTRO' | 'PAUSA' | 'FUERA'> = {
+  ENTRADA: 'DENTRO',
+  'FIN PAUSA': 'DENTRO',
+  'INICIO PAUSA': 'PAUSA',
+  SALIDA: 'FUERA',
+};
+
+export const GENESIS = 'GENESIS';
+export const HASH_VER = 3;
+export const SEP_EMPRESA = '.';
+export const MAX_HORAS_JORNADA_ABIERTA = 16;
+export const AUTOR_AUTO = 'SISTEMA (marcaje automático)';
+
+export interface Empresa {
+  codigo: string;
+  nombre: string;
+  activa: boolean;
+  icono_png_b64?: string;
+  actualizado?: string;
+  eliminada?: boolean;
+  marcaje_auto?: boolean;
+  tolerancia_min?: number | null;
+}
+
+export interface Empleado {
+  num_empleado: string; // Formato "EMPRESA.NUM" (ej. "001.001")
+  nombre: string;
+  departamento: string;
+  jornada: string;
+  horario_manana: string;
+  horario_tarde: string;
+  jornada_horas?: number | null;
+  clave: string; // pbkdf2$... o texto plano legado
+  activo: boolean;
+  marcaje_auto?: boolean;
+  empresa?: string;
+  actualizado?: string;
+}
+
+export interface RegistroV3 {
+  id?: number;
+  evento_uuid: string;
+  equipo_id: string;
+  seq: number;
+  firma: string;
+  fecha: string; // DD/MM/AAAA
+  hora: string; // HH:MM:SS
+  tipo_registro: TipoRegistro;
+  num_empleado: string;
+  nombre_apellidos: string;
+  departamento: string;
+  tipo_jornada: string;
+  horario: string;
+  timestamp_sellado: string; // ISO local
+  hash_evento: string;
+  hash_anterior: string;
+  timestamp_utc: string; // ISO UTC
+  desvio_reloj_s: number | null;
+  hash_ver: number;
+  origen: string;
+  recibido_utc?: string;
+  subido?: boolean;
+}
+
+export interface CorreccionV3 {
+  id?: number;
+  evento_uuid?: string;
+  equipo_id?: string;
+  seq?: number;
+  firma?: string;
+  hash_ver?: number;
+  ref_uuid?: string;
+  momento_utc?: string;
+  timestamp_sellado: string;
+  timestamp_utc: string;
+  accion: 'ALTA' | 'ANULAR' | 'MODIFICAR';
+  registro_id?: number | null;
+  correccion_ref?: number | null;
+  num_empleado: string;
+  nombre_apellidos: string;
+  fecha: string;
+  hora: string;
+  tipo_registro: string;
+  motivo: string;
+  documento: string;
+  conforme_trabajador: number;
+  autor: string;
+  hash_evento: string;
+  hash_anterior: string;
+  recibido_utc?: string;
+}
+
+export interface DispositivoNube {
+  equipo_id: string;
+  empresa?: string;
+  clave_publica: string;
+  tipo: string; // 'PC' | 'MOVIL'
+  nombre?: string;
+  revocado_en?: string | null;
+}
+
+export interface IdentidadDispositivo {
+  equipo_id: string;
+  clave_privada_hex: string; // 32-byte raw Ed25519 seed in hex
+  clave_publica_hex: string; // 32-byte raw Ed25519 public key in hex
+  creado_utc: string;
+}
+
+export interface CloudConfig {
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+  claveId: string;
+  secreto: string;
+  empresaActiva: string;
+  pausaComputaComoTrabajo: boolean;
+  fueraHorarioMargenMin: number;
+}
+
+export interface ModoEmpleadoConfig {
+  activo: boolean;
+  pinHash: string; // pbkdf2$...
+  empleadoFijo: string; // '' for shared tablet, or 'EMPRESA.NUM' for a single employee
+  intentosFallidos: number;
+  bloqueadoHastaMs: number;
+}
+
+export interface SyncCursors {
+  subidoSeqRegistros: number;
+  desdeIdRegistros: number;
+  desdeIdCorrecciones: number;
+  ultimoSyncUtc: string;
+}
+
+export interface EventoEfectivo {
+  id: string;
+  evento_uuid?: string;
+  orden: [number, number];
+  dt: Date;
+  tsMs: number;
+  tipo: TipoRegistro;
+  num: string;
+  nombre: string;
+  dep: string;
+  jornada: string;
+  horario: string;
+  corr: boolean;
+  conforme: boolean;
+  auto: boolean;
+  origen: string;
+  equipo_id?: string;
+  seq?: number;
+  hash_evento?: string;
+  subido?: boolean;
+}
+
+export interface FilaJornada {
+  dateKey: string; // YYYY-MM-DD
+  fecha: string; // DD/MM/AAAA
+  num: string;
+  nombre: string;
+  dep: string;
+  jornada: string;
+  ent_m: string;
+  sal_m: string;
+  ini_p: string;
+  fin_p: string;
+  ent_t: string;
+  sal_t: string;
+  trabajo_s: number;
+  pausa_s: number;
+  extra_s: number | null;
+  incid: string;
+  en_curso: boolean;
+}
+
+export interface ResumenMensual {
+  num: string;
+  nombre: string;
+  mes: string; // YYYY-MM
+  dias: number;
+  trabajo_s: number;
+  extra_s: number;
+  extra_definido: boolean;
+  incidencias: number;
+}

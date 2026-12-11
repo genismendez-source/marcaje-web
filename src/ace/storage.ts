@@ -1,0 +1,187 @@
+import {generarIdentidad} from './crypto';
+import type {
+  CloudConfig,
+  CorreccionV3,
+  DispositivoNube,
+  Empleado,
+  Empresa,
+  IdentidadDispositivo,
+  ModoEmpleadoConfig,
+  RegistroV3,
+  SyncCursors,
+} from './types';
+
+const KEYS = {
+  IDENTIDAD: 'ace_movil_identidad_v3',
+  CLOUD_CFG: 'ace_movil_cloud_cfg_v1',
+  MODO_EMPLEADO: 'ace_movil_modo_empleado_v1',
+  EMPRESAS: 'ace_movil_empresas_v1',
+  EMPLEADOS: 'ace_movil_empleados_v1',
+  REGISTROS: 'ace_movil_registros_v3',
+  CORRECCIONES: 'ace_movil_correcciones_v3',
+  DISPOSITIVOS: 'ace_movil_dispositivos_v3',
+  APROBADOS: 'ace_movil_aprobados_v3',
+  CURSORS: 'ace_movil_sync_cursors_v3',
+} as const;
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson<T>(key: string, value: T): void {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+export function cargarOCrearIdentidad(): IdentidadDispositivo {
+  const existing = readJson<IdentidadDispositivo | null>(KEYS.IDENTIDAD, null);
+  if (
+    existing &&
+    typeof existing.equipo_id === 'string' &&
+    existing.clave_privada_hex?.length === 64 &&
+    existing.clave_publica_hex?.length === 64
+  ) {
+    return existing;
+  }
+  const nueva = generarIdentidad();
+  writeJson(KEYS.IDENTIDAD, nueva);
+  return nueva;
+}
+
+export function cargarCloudConfig(): CloudConfig {
+  return readJson<CloudConfig>(KEYS.CLOUD_CFG, {
+    supabaseUrl: '',
+    supabaseAnonKey: '',
+    claveId: '',
+    secreto: '',
+    empresaActiva: '001',
+    pausaComputaComoTrabajo: false,
+    fueraHorarioMargenMin: 15,
+  });
+}
+
+export function guardarCloudConfig(cfg: CloudConfig): void {
+  writeJson(KEYS.CLOUD_CFG, cfg);
+}
+
+export function cargarModoEmpleado(): ModoEmpleadoConfig {
+  const raw = readJson<Partial<ModoEmpleadoConfig>>(KEYS.MODO_EMPLEADO, {});
+  return {
+    activo: Boolean(raw.activo && raw.pinHash),
+    pinHash: typeof raw.pinHash === 'string' ? raw.pinHash : '',
+    empleadoFijo: typeof raw.empleadoFijo === 'string' ? raw.empleadoFijo : '',
+    intentosFallidos: typeof raw.intentosFallidos === 'number' ? raw.intentosFallidos : 0,
+    bloqueadoHastaMs: typeof raw.bloqueadoHastaMs === 'number' ? raw.bloqueadoHastaMs : 0,
+  };
+}
+
+export function guardarModoEmpleado(cfg: ModoEmpleadoConfig): void {
+  writeJson(KEYS.MODO_EMPLEADO, cfg);
+}
+
+export function cargarEmpresas(): Empresa[] {
+  return readJson<Empresa[]>(KEYS.EMPRESAS, []);
+}
+
+export function guardarEmpresas(empresas: Empresa[]): void {
+  writeJson(KEYS.EMPRESAS, empresas);
+}
+
+export function cargarEmpleados(): Record<string, Empleado> {
+  return readJson<Record<string, Empleado>>(KEYS.EMPLEADOS, {});
+}
+
+export function guardarEmpleados(empleados: Record<string, Empleado>): void {
+  writeJson(KEYS.EMPLEADOS, empleados);
+}
+
+export function cargarRegistros(): RegistroV3[] {
+  return readJson<RegistroV3[]>(KEYS.REGISTROS, []);
+}
+
+export function guardarRegistros(registros: RegistroV3[]): void {
+  writeJson(KEYS.REGISTROS, registros);
+}
+
+export function cargarCorrecciones(): CorreccionV3[] {
+  return readJson<CorreccionV3[]>(KEYS.CORRECCIONES, []);
+}
+
+export function guardarCorrecciones(correcciones: CorreccionV3[]): void {
+  writeJson(KEYS.CORRECCIONES, correcciones);
+}
+
+export function cargarDispositivos(): DispositivoNube[] {
+  return readJson<DispositivoNube[]>(KEYS.DISPOSITIVOS, []);
+}
+
+export function guardarDispositivos(dispositivos: DispositivoNube[]): void {
+  writeJson(KEYS.DISPOSITIVOS, dispositivos);
+}
+
+export function cargarAprobados(): string[] {
+  return readJson<string[]>(KEYS.APROBADOS, []);
+}
+
+export function guardarAprobados(aprobados: string[]): void {
+  writeJson(KEYS.APROBADOS, aprobados);
+}
+
+export function cargarSyncCursors(): SyncCursors {
+  return readJson<SyncCursors>(KEYS.CURSORS, {
+    subidoSeqRegistros: 0,
+    desdeIdRegistros: 0,
+    desdeIdCorrecciones: 0,
+    ultimoSyncUtc: '',
+  });
+}
+
+export function guardarSyncCursors(cursors: SyncCursors): void {
+  writeJson(KEYS.CURSORS, cursors);
+}
+
+export function mergeRegistros(locales: RegistroV3[], remotos: RegistroV3[]): RegistroV3[] {
+  const byUuid = new Map<string, RegistroV3>();
+  for (const r of locales) {
+    byUuid.set(r.evento_uuid, r);
+  }
+  for (const r of remotos) {
+    const prev = byUuid.get(r.evento_uuid);
+    if (!prev) {
+      byUuid.set(r.evento_uuid, {...r, subido: true});
+    } else {
+      byUuid.set(r.evento_uuid, {
+        ...prev,
+        id: r.id ?? prev.id,
+        recibido_utc: r.recibido_utc ?? prev.recibido_utc,
+        subido: true,
+      });
+    }
+  }
+  return Array.from(byUuid.values()).sort((a, b) => {
+    const ta = Date.parse(a.timestamp_utc) || 0;
+    const tb = Date.parse(b.timestamp_utc) || 0;
+    if (ta !== tb) return ta - tb;
+    return (a.seq ?? 0) - (b.seq ?? 0);
+  });
+}
+
+export function mergeCorrecciones(
+  locales: CorreccionV3[],
+  remotas: CorreccionV3[],
+): CorreccionV3[] {
+  const byKey = new Map<string, CorreccionV3>();
+  const keyOf = (c: CorreccionV3) => c.evento_uuid || `id:${c.id ?? c.hash_evento}`;
+  for (const c of locales) byKey.set(keyOf(c), c);
+  for (const c of remotas) byKey.set(keyOf(c), c);
+  return Array.from(byKey.values()).sort((a, b) => {
+    const ta = Date.parse(a.timestamp_utc) || 0;
+    const tb = Date.parse(b.timestamp_utc) || 0;
+    return ta - tb;
+  });
+}
