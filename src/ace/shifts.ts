@@ -70,6 +70,20 @@ export function esTipoRegistro(v: string): v is TipoRegistro {
   return (TIPOS_VALIDOS as readonly string[]).includes(v);
 }
 
+function parseTimestampUtcMs(raw?: string): number {
+  const s = (raw || '').trim();
+  if (!s) return Number.NaN;
+  // Normalize PostgreSQL space separator and short offsets (+00 -> +00:00)
+  let iso = s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s;
+  if (/[+-]\d{2}$/.test(iso)) {
+    iso = `${iso}:00`;
+  } else if (!/(Z|[+-]\d{2}:\d{2})$/i.test(iso)) {
+    // Naive UTC string must not be parsed as local time
+    iso = `${iso}Z`;
+  }
+  return Date.parse(iso);
+}
+
 /**
  * Mirrors hora20_12_gem4.cargar_eventos_efectivos:
  * Combines registros + correcciones (ALTA, MODIFICAR, ANULAR) by id AND evento_uuid/ref_uuid.
@@ -92,13 +106,22 @@ export function cargarEventosEfectivos(
   const corrAnuladasUuids = new Set<string>();
 
   for (const c of corrFiltradas) {
+    const refUuid = (c.ref_uuid || '').trim();
     if (c.accion === 'ANULAR' || c.accion === 'MODIFICAR') {
-      if (c.registro_id != null) anuladosIds.add(c.registro_id);
-      if (c.ref_uuid) anuladosUuids.add(c.ref_uuid);
+      if (refUuid) {
+        // v3 correction: match exclusively by ref_uuid so a PC's local SQLite registro_id
+        // cannot collide with an unrelated Supabase registros.id
+        anuladosUuids.add(refUuid);
+      } else if (c.registro_id != null) {
+        anuladosIds.add(c.registro_id);
+      }
     }
     if (c.accion === 'ANULAR') {
-      if (c.correccion_ref != null) corrAnuladasIds.add(c.correccion_ref);
-      if (c.ref_uuid) corrAnuladasUuids.add(c.ref_uuid);
+      if (refUuid) {
+        corrAnuladasUuids.add(refUuid);
+      } else if (c.correccion_ref != null) {
+        corrAnuladasIds.add(c.correccion_ref);
+      }
     }
   }
 
@@ -110,7 +133,7 @@ export function cargarEventosEfectivos(
       (c.id != null && corrAnuladasIds.has(c.id)) ||
       (c.evento_uuid != null && corrAnuladasUuids.has(c.evento_uuid));
     if (c.accion === 'MODIFICAR' && !anulada) {
-      const refKey = c.ref_uuid || (c.registro_id != null ? `id:${c.registro_id}` : '');
+      const refKey = (c.ref_uuid || '').trim() || (c.registro_id != null ? `id:${c.registro_id}` : '');
       if (refKey) ultimaModPorRef.set(refKey, cKey);
     }
   });
@@ -127,7 +150,8 @@ export function cargarEventosEfectivos(
       horario: r.horario,
     });
     const dt = parseFechaHoraEs(r.fecha, r.hora);
-    if (!dt || !esTipoRegistro(r.tipo_registro)) return;
+    const tipoNorm = String(r.tipo_registro || '').trim();
+    if (!dt || !esTipoRegistro(tipoNorm)) return;
 
     const anulado =
       (r.id != null && anuladosIds.has(r.id)) ||
@@ -137,7 +161,7 @@ export function cargarEventosEfectivos(
       return;
     }
 
-    const parsedUtc = r.timestamp_utc ? Date.parse(r.timestamp_utc) : Number.NaN;
+    const parsedUtc = parseTimestampUtcMs(r.timestamp_utc);
     const tsMs = Number.isFinite(parsedUtc) ? parsedUtc : dt.getTime();
     eventos.push({
       id: r.id != null ? String(r.id) : `L${r.seq}`,
@@ -145,7 +169,7 @@ export function cargarEventosEfectivos(
       orden: [0, r.id ?? r.seq ?? idx],
       dt,
       tsMs,
-      tipo: r.tipo_registro,
+      tipo: tipoNorm,
       num: r.num_empleado,
       nombre: r.nombre_apellidos,
       dep: r.departamento,
@@ -171,12 +195,13 @@ export function cargarEventosEfectivos(
 
     const cKey = c.evento_uuid || `id:${c.id ?? idx}`;
     if (c.accion === 'MODIFICAR') {
-      const refKey = c.ref_uuid || (c.registro_id != null ? `id:${c.registro_id}` : '');
+      const refKey = (c.ref_uuid || '').trim() || (c.registro_id != null ? `id:${c.registro_id}` : '');
       if (refKey && ultimaModPorRef.get(refKey) !== cKey) return;
     }
 
     const dt = parseFechaHoraEs(c.fecha, c.hora);
-    if (!dt || !esTipoRegistro(c.tipo_registro)) return;
+    const tipoNorm = String(c.tipo_registro || '').trim();
+    if (!dt || !esTipoRegistro(tipoNorm)) return;
 
     const meta = ultimos.get(c.num_empleado) ?? {
       nombre: c.nombre_apellidos,
@@ -185,7 +210,7 @@ export function cargarEventosEfectivos(
       horario: '',
     };
 
-    const parsedMom = c.momento_utc ? Date.parse(c.momento_utc) : Number.NaN;
+    const parsedMom = parseTimestampUtcMs(c.momento_utc);
     const tsMs = Number.isFinite(parsedMom) ? parsedMom : dt.getTime();
 
     eventos.push({
@@ -194,7 +219,7 @@ export function cargarEventosEfectivos(
       orden: [1, c.id ?? idx],
       dt,
       tsMs,
-      tipo: c.tipo_registro,
+      tipo: tipoNorm,
       num: c.num_empleado,
       nombre: c.nombre_apellidos || meta.nombre,
       dep: meta.dep,

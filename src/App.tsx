@@ -267,15 +267,24 @@ export default function App() {
           forzarCompleto || esJefeCfg || nextCursors.desdeIdRegistros === 0;
         const desdeReg = usarDescargaCompleta ? 0 : nextCursors.desdeIdRegistros;
         const desdeCor = usarDescargaCompleta ? 0 : nextCursors.desdeIdCorrecciones;
+        const emprCodigos = (emprRemotas.length > 0 ? emprRemotas : cargarEmpresas())
+          .filter((e) => !e.eliminada)
+          .map((e) => e.codigo);
 
         const [descReg, descCor, legReg, legCor, dispInfo] = await Promise.all([
-          descargarEventosV3(activeCfg, 'registros', desdeReg),
-          descargarEventosV3(activeCfg, 'correcciones', desdeCor),
+          descargarEventosV3(activeCfg, 'registros', desdeReg).catch(() => ({
+            filas: [] as Array<Record<string, unknown>>,
+            nuevoDesdeId: desdeReg,
+          })),
+          descargarEventosV3(activeCfg, 'correcciones', desdeCor).catch(() => ({
+            filas: [] as Array<Record<string, unknown>>,
+            nuevoDesdeId: desdeCor,
+          })),
           usarDescargaCompleta
-            ? descargarEventosLegados(activeCfg, 'registros', 0).catch(() => [])
+            ? descargarEventosLegados(activeCfg, 'registros', 0, emprCodigos).catch(() => [])
             : Promise.resolve([]),
           usarDescargaCompleta
-            ? descargarEventosLegados(activeCfg, 'correcciones', 0).catch(() => [])
+            ? descargarEventosLegados(activeCfg, 'correcciones', 0, emprCodigos).catch(() => [])
             : Promise.resolve([]),
           listarDispositivosV3(activeCfg).catch(() => ({
             dispositivos: cargarDispositivos(),

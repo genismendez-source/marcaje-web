@@ -201,19 +201,20 @@ export async function descargarEventosV3(
     filas.push(...lote);
     if (lote.length > 0) {
       const maxId = Math.max(...lote.map((r) => Number(r.id ?? 0)));
-      if (maxId > cursor) cursor = maxId;
+      if (maxId <= cursor) break;
+      cursor = maxId;
     }
     if (lote.length < limite) break;
   }
   return {filas, nuevoDesdeId: cursor};
 }
 
-export async function descargarEventosLegados(
+async function descargarLegadosPaginado(
   cfg: CloudConfig,
-  tabla: 'registros' | 'correcciones',
+  fn: string,
+  extraParams: Record<string, unknown>,
   desdeId = 0,
 ): Promise<Array<Record<string, unknown>>> {
-  const fn = tabla === 'registros' ? 'ace_listar_registros' : 'ace_listar_correcciones';
   const filas: Array<Record<string, unknown>> = [];
   let cursor = desdeId;
   const limite = 1000;
@@ -222,16 +223,56 @@ export async function descargarEventosLegados(
       (await llamarRpc<Array<Record<string, unknown>>>(
         cfg,
         fn,
-        {p_desde_id: cursor, p_limite: limite},
+        {p_desde_id: cursor, p_limite: limite, ...extraParams},
         20_000,
       )) || [];
     filas.push(...lote);
     if (lote.length > 0) {
       const maxId = Math.max(...lote.map((r) => Number(r.id ?? 0)));
-      if (maxId > cursor) cursor = maxId;
+      if (maxId <= cursor) break;
+      cursor = maxId;
     }
     if (lote.length < limite) break;
   }
+  return filas;
+}
+
+export async function descargarEventosLegados(
+  cfg: CloudConfig,
+  tabla: 'registros' | 'correcciones',
+  desdeId = 0,
+  empresasCodigos: string[] = [],
+): Promise<Array<Record<string, unknown>>> {
+  const fn = tabla === 'registros' ? 'ace_listar_registros' : 'ace_listar_correcciones';
+  const esJefe = cfg.claveId.trim().toUpperCase() === '__JEFE__';
+
+  // Try signature with p_empresa: null first (matches consultar_jefe_registros in ace_cloud_sync.py),
+  // then fall back to 4-parameter signature without p_empresa.
+  let filas: Array<Record<string, unknown>> = [];
+  let falloConEmpresa = false;
+  try {
+    filas = await descargarLegadosPaginado(cfg, fn, {p_empresa: null}, desdeId);
+  } catch {
+    falloConEmpresa = true;
+    try {
+      filas = await descargarLegadosPaginado(cfg, fn, {}, desdeId);
+    } catch {
+      filas = [];
+    }
+  }
+
+  // If in __JEFE__ mode and global query returned nothing, try per-company queries
+  if (esJefe && filas.length === 0 && !falloConEmpresa && empresasCodigos.length > 0) {
+    const porEmpresa = await Promise.all(
+      empresasCodigos.map((cod) =>
+        descargarLegadosPaginado(cfg, fn, {p_empresa: cod}, desdeId).catch(() => []),
+      ),
+    );
+    for (const arr of porEmpresa) {
+      filas.push(...arr);
+    }
+  }
+
   return filas;
 }
 
@@ -260,25 +301,25 @@ export function normalizarRegistroRemoto(r: Record<string, unknown>): RegistroV3
   return {
     id: r.id != null ? Number(r.id) : undefined,
     evento_uuid: uuid || `legacy-r-${r.id}`,
-    equipo_id: String(r.equipo_id ?? ''),
+    equipo_id: String(r.equipo_id ?? '').trim(),
     seq: Number(r.seq ?? 0),
-    firma: String(r.firma ?? ''),
+    firma: String(r.firma ?? '').trim(),
     fecha,
     hora,
-    tipo_registro: String(r.tipo_registro ?? 'ENTRADA') as RegistroV3['tipo_registro'],
-    num_empleado: String(r.num_empleado ?? ''),
-    nombre_apellidos: String(r.nombre_apellidos ?? ''),
-    departamento: String(r.departamento ?? ''),
-    tipo_jornada: String(r.tipo_jornada ?? 'Normal'),
-    horario: String(r.horario ?? ''),
-    timestamp_sellado: String(r.timestamp_sellado ?? ''),
-    hash_evento: String(r.hash_evento ?? ''),
-    hash_anterior: String(r.hash_anterior ?? ''),
-    timestamp_utc: String(r.timestamp_utc ?? ''),
+    tipo_registro: String(r.tipo_registro ?? 'ENTRADA').trim() as RegistroV3['tipo_registro'],
+    num_empleado: String(r.num_empleado ?? '').trim(),
+    nombre_apellidos: String(r.nombre_apellidos ?? '').trim(),
+    departamento: String(r.departamento ?? '').trim(),
+    tipo_jornada: String(r.tipo_jornada ?? 'Normal').trim(),
+    horario: String(r.horario ?? '').trim(),
+    timestamp_sellado: String(r.timestamp_sellado ?? '').trim(),
+    hash_evento: String(r.hash_evento ?? '').trim(),
+    hash_anterior: String(r.hash_anterior ?? '').trim(),
+    timestamp_utc: String(r.timestamp_utc ?? '').trim(),
     desvio_reloj_s: typeof r.desvio_reloj_s === 'number' ? r.desvio_reloj_s : null,
     hash_ver: Number(r.hash_ver ?? 3),
-    origen: String(r.origen ?? 'FICHAJE_NUBE'),
-    recibido_utc: r.recibido_utc ? String(r.recibido_utc) : undefined,
+    origen: String(r.origen ?? 'FICHAJE_NUBE').trim(),
+    recibido_utc: r.recibido_utc ? String(r.recibido_utc).trim() : undefined,
     subido: true,
   };
 }
@@ -286,29 +327,29 @@ export function normalizarRegistroRemoto(r: Record<string, unknown>): RegistroV3
 export function normalizarCorreccionRemota(c: Record<string, unknown>): CorreccionV3 {
   return {
     id: c.id != null ? Number(c.id) : undefined,
-    evento_uuid: c.evento_uuid ? String(c.evento_uuid) : undefined,
-    equipo_id: c.equipo_id ? String(c.equipo_id) : undefined,
+    evento_uuid: c.evento_uuid ? String(c.evento_uuid).trim() : undefined,
+    equipo_id: c.equipo_id ? String(c.equipo_id).trim() : undefined,
     seq: c.seq != null ? Number(c.seq) : undefined,
-    firma: c.firma ? String(c.firma) : undefined,
+    firma: c.firma ? String(c.firma).trim() : undefined,
     hash_ver: c.hash_ver != null ? Number(c.hash_ver) : 3,
-    ref_uuid: c.ref_uuid ? String(c.ref_uuid) : '',
-    momento_utc: c.momento_utc ? String(c.momento_utc) : '',
-    timestamp_sellado: String(c.timestamp_sellado ?? ''),
-    timestamp_utc: String(c.timestamp_utc ?? ''),
-    accion: String(c.accion ?? 'ALTA') as CorreccionV3['accion'],
+    ref_uuid: c.ref_uuid ? String(c.ref_uuid).trim() : '',
+    momento_utc: c.momento_utc ? String(c.momento_utc).trim() : '',
+    timestamp_sellado: String(c.timestamp_sellado ?? '').trim(),
+    timestamp_utc: String(c.timestamp_utc ?? '').trim(),
+    accion: String(c.accion ?? 'ALTA').trim() as CorreccionV3['accion'],
     registro_id: c.registro_id != null ? Number(c.registro_id) : null,
     correccion_ref: c.correccion_ref != null ? Number(c.correccion_ref) : null,
-    num_empleado: String(c.num_empleado ?? ''),
-    nombre_apellidos: String(c.nombre_apellidos ?? ''),
-    fecha: String(c.fecha ?? ''),
-    hora: String(c.hora ?? ''),
-    tipo_registro: String(c.tipo_registro ?? ''),
-    motivo: String(c.motivo ?? ''),
-    documento: String(c.documento ?? ''),
+    num_empleado: String(c.num_empleado ?? '').trim(),
+    nombre_apellidos: String(c.nombre_apellidos ?? '').trim(),
+    fecha: String(c.fecha ?? '').trim(),
+    hora: String(c.hora ?? '').trim(),
+    tipo_registro: String(c.tipo_registro ?? '').trim(),
+    motivo: String(c.motivo ?? '').trim(),
+    documento: String(c.documento ?? '').trim(),
     conforme_trabajador: Number(c.conforme_trabajador ?? 0),
-    autor: String(c.autor ?? ''),
-    hash_evento: String(c.hash_evento ?? ''),
-    hash_anterior: String(c.hash_anterior ?? ''),
-    recibido_utc: c.recibido_utc ? String(c.recibido_utc) : undefined,
+    autor: String(c.autor ?? '').trim(),
+    hash_evento: String(c.hash_evento ?? '').trim(),
+    hash_anterior: String(c.hash_anterior ?? '').trim(),
+    recibido_utc: c.recibido_utc ? String(c.recibido_utc).trim() : undefined,
   };
 }
