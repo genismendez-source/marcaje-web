@@ -208,6 +208,33 @@ export async function descargarEventosV3(
   return {filas, nuevoDesdeId: cursor};
 }
 
+export async function descargarEventosLegados(
+  cfg: CloudConfig,
+  tabla: 'registros' | 'correcciones',
+  desdeId = 0,
+): Promise<Array<Record<string, unknown>>> {
+  const fn = tabla === 'registros' ? 'ace_listar_registros' : 'ace_listar_correcciones';
+  const filas: Array<Record<string, unknown>> = [];
+  let cursor = desdeId;
+  const limite = 1000;
+  for (let page = 0; page < 20; page++) {
+    const lote =
+      (await llamarRpc<Array<Record<string, unknown>>>(
+        cfg,
+        fn,
+        {p_desde_id: cursor, p_limite: limite},
+        20_000,
+      )) || [];
+    filas.push(...lote);
+    if (lote.length > 0) {
+      const maxId = Math.max(...lote.map((r) => Number(r.id ?? 0)));
+      if (maxId > cursor) cursor = maxId;
+    }
+    if (lote.length < limite) break;
+  }
+  return filas;
+}
+
 export async function listarDispositivosV3(cfg: CloudConfig): Promise<{
   dispositivos: DispositivoNube[];
   aprobados: string[];

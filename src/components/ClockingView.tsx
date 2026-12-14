@@ -20,7 +20,12 @@ import {
   fmtHm,
   separarClaveEmpleado,
 } from '../ace/shifts';
-import {formatFechaEs, formatHoraEs, verificarClaveEmpleado} from '../ace/crypto';
+import {
+  formatFechaEs,
+  formatHoraEs,
+  tieneClaveAlmacenada,
+  verificarClaveEmpleado,
+} from '../ace/crypto';
 import type {
   CloudConfig,
   CorreccionV3,
@@ -37,6 +42,7 @@ interface ClockingViewProps {
   registros: RegistroV3[];
   correcciones: CorreccionV3[];
   esModoJefe: boolean;
+  esClaveJefe: boolean;
   bloqueadoParaEmpleado: boolean;
   empleadoFijo: string;
   dispositivoEnrolado: boolean;
@@ -62,6 +68,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   registros,
   correcciones,
   esModoJefe,
+  esClaveJefe,
   bloqueadoParaEmpleado,
   empleadoFijo,
   dispositivoEnrolado,
@@ -205,7 +212,18 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       });
       return {ok: false, key: ''};
     }
-    if (!verificarClaveEmpleado(clave.trim(), empleadoActual.clave)) {
+    if (!tieneClaveAlmacenada(empleadoActual.clave)) {
+      setDesbloqueadoKey(null);
+      setFeedback({
+        tipo: 'error',
+        titulo: esClaveJefe ? 'Sesión en modo __JEFE__ (solo lectura)' : 'Clave no sincronizada en la nube',
+        detalle: esClaveJefe
+          ? 'La conexión __JEFE__ no incluye claves de empleados ni permite fichar. Configura el cloud_secreto.json de la empresa (por ejemplo 002) en Nube y APK.'
+          : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su clave en ACE Windows y vuelve a sincronizar.',
+      });
+      return {ok: false, key: ''};
+    }
+    if (!verificarClaveEmpleado(clave, empleadoActual.clave)) {
       setClave('');
       setDesbloqueadoKey(null);
       setFeedback({
@@ -467,7 +485,6 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
                   id="input-clave-emp"
                   type={verClave ? 'text' : 'password'}
                   autoComplete="current-password"
-                  maxLength={15}
                   value={clave}
                   onChange={(e) => setClave(e.target.value)}
                   placeholder="••••••••"

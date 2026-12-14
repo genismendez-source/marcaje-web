@@ -147,26 +147,48 @@ export function guardarSyncCursors(cursors: SyncCursors): void {
 
 export function mergeRegistros(locales: RegistroV3[], remotos: RegistroV3[]): RegistroV3[] {
   const byUuid = new Map<string, RegistroV3>();
+  const uuidById = new Map<number, string>();
+
   for (const r of locales) {
     byUuid.set(r.evento_uuid, r);
+    if (r.id != null) uuidById.set(r.id, r.evento_uuid);
   }
   for (const r of remotos) {
-    const prev = byUuid.get(r.evento_uuid);
+    const existingUuidById = r.id != null ? uuidById.get(r.id) : undefined;
+    const prev = byUuid.get(r.evento_uuid) ?? (existingUuidById ? byUuid.get(existingUuidById) : undefined);
+
     if (!prev) {
       byUuid.set(r.evento_uuid, {...r, subido: true});
+      if (r.id != null) uuidById.set(r.id, r.evento_uuid);
     } else {
-      byUuid.set(r.evento_uuid, {
+      // Prefer real v3 UUID over synthetic legacy-r-<id>
+      const keepKey = prev.evento_uuid.startsWith('legacy-r-') && !r.evento_uuid.startsWith('legacy-r-')
+        ? r.evento_uuid
+        : prev.evento_uuid;
+      if (keepKey !== prev.evento_uuid) {
+        byUuid.delete(prev.evento_uuid);
+      }
+      const merged: RegistroV3 = {
         ...prev,
+        ...(r.evento_uuid.startsWith('legacy-r-') ? {} : {
+          evento_uuid: r.evento_uuid,
+          equipo_id: r.equipo_id || prev.equipo_id,
+          seq: r.seq || prev.seq,
+          firma: r.firma || prev.firma,
+        }),
         id: r.id ?? prev.id,
         recibido_utc: r.recibido_utc ?? prev.recibido_utc,
         subido: true,
-      });
+      };
+      byUuid.set(keepKey, merged);
+      if (merged.id != null) uuidById.set(merged.id, keepKey);
     }
   }
   return Array.from(byUuid.values()).sort((a, b) => {
     const ta = Date.parse(a.timestamp_utc) || 0;
     const tb = Date.parse(b.timestamp_utc) || 0;
     if (ta !== tb) return ta - tb;
+    if ((a.id ?? 0) !== (b.id ?? 0)) return (a.id ?? 0) - (b.id ?? 0);
     return (a.seq ?? 0) - (b.seq ?? 0);
   });
 }
@@ -176,12 +198,33 @@ export function mergeCorrecciones(
   remotas: CorreccionV3[],
 ): CorreccionV3[] {
   const byKey = new Map<string, CorreccionV3>();
+  const keyById = new Map<number, string>();
   const keyOf = (c: CorreccionV3) => c.evento_uuid || `id:${c.id ?? c.hash_evento}`;
-  for (const c of locales) byKey.set(keyOf(c), c);
-  for (const c of remotas) byKey.set(keyOf(c), c);
+
+  for (const c of locales) {
+    const k = keyOf(c);
+    byKey.set(k, c);
+    if (c.id != null) keyById.set(c.id, k);
+  }
+  for (const c of remotas) {
+    const existingById = c.id != null ? keyById.get(c.id) : undefined;
+    const k = keyOf(c);
+    if (existingById && existingById !== k) {
+      // Keep v3 entry (with evento_uuid) over id-only legacy entry
+      if (c.evento_uuid) {
+        byKey.delete(existingById);
+        byKey.set(k, c);
+        if (c.id != null) keyById.set(c.id, k);
+      }
+      continue;
+    }
+    byKey.set(k, c);
+    if (c.id != null) keyById.set(c.id, k);
+  }
   return Array.from(byKey.values()).sort((a, b) => {
     const ta = Date.parse(a.timestamp_utc) || 0;
     const tb = Date.parse(b.timestamp_utc) || 0;
-    return ta - tb;
+    if (ta !== tb) return ta - tb;
+    return (a.id ?? 0) - (b.id ?? 0);
   });
 }

@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Clock, Cloud, History, Lock, RefreshCw, WifiOff} from 'lucide-react';
 import {
+  descargarEventosLegados,
   descargarEventosV3,
   descubrirDesdeGithub,
   listarDispositivosV3,
@@ -81,16 +82,19 @@ export default function App() {
 
   const syncLockRef = useRef(false);
   const syncRerunRef = useRef(false);
+  const cloudCfgRef = useRef(cloudCfg);
   const registrosRef = useRef(registros);
   const correccionesRef = useRef(correcciones);
   const cursorsRef = useRef(cursors);
 
+  cloudCfgRef.current = cloudCfg;
   registrosRef.current = registros;
   correccionesRef.current = correcciones;
   cursorsRef.current = cursors;
 
+  const esClaveJefe = cloudCfg.claveId.trim().toUpperCase() === '__JEFE__';
   const bloqueadoParaEmpleado = modoEmpleado.activo && !adminDesbloqueado;
-  const esModoJefe = cloudCfg.claveId.trim().toUpperCase() === '__JEFE__' && !bloqueadoParaEmpleado;
+  const esModoJefe = esClaveJefe && !bloqueadoParaEmpleado;
   const empleadoFijoActivo = bloqueadoParaEmpleado ? modoEmpleado.empleadoFijo : '';
 
   const handleActualizarModoEmpleado = useCallback(
@@ -125,32 +129,65 @@ export default function App() {
     [registros, identidad.equipo_id],
   );
 
-  const handleGuardarConfig = useCallback((nextCfg: CloudConfig) => {
-    setCloudCfg(nextCfg);
-    guardarCloudConfig(nextCfg);
-  }, []);
+  const handleGuardarConfig = useCallback(
+    (nextCfg: CloudConfig) => {
+      const prevKey = cloudCfgRef.current.claveId.trim().toUpperCase();
+      const nextKey = nextCfg.claveId.trim().toUpperCase();
+      cloudCfgRef.current = nextCfg;
+      setCloudCfg(nextCfg);
+      guardarCloudConfig(nextCfg);
+
+      // Switching company / __JEFE__ requires resetting download cursors and stale remote caches
+      if (prevKey !== nextKey) {
+        const soloPendientesLocales = registrosRef.current.filter(
+          (r) => r.equipo_id === identidad.equipo_id && !r.subido,
+        );
+        const resetCursors: SyncCursors = {
+          ...cursorsRef.current,
+          desdeIdRegistros: 0,
+          desdeIdCorrecciones: 0,
+        };
+        registrosRef.current = soloPendientesLocales;
+        correccionesRef.current = [];
+        cursorsRef.current = resetCursors;
+        setRegistros(soloPendientesLocales);
+        guardarRegistros(soloPendientesLocales);
+        setCorrecciones([]);
+        guardarCorrecciones([]);
+        setEmpleados({});
+        guardarEmpleados({});
+        setEmpresas([]);
+        guardarEmpresas([]);
+        setCursors(resetCursors);
+        guardarSyncCursors(resetCursors);
+        setEmpleadoAutorizado(null);
+      }
+    },
+    [identidad.equipo_id],
+  );
 
   const handleCambiarEmpresa = useCallback(
     (cod: string) => {
-      const next = {...cloudCfg, empresaActiva: cod};
+      const next = {...cloudCfgRef.current, empresaActiva: cod};
       handleGuardarConfig(next);
     },
-    [cloudCfg, handleGuardarConfig],
+    [handleGuardarConfig],
   );
 
   const sincronizarNube = useCallback(
-    async (cfgOverride?: CloudConfig) => {
+    async (cfgOverride?: CloudConfig, forzarCompleto = false) => {
       if (syncLockRef.current) {
         syncRerunRef.current = true;
         return;
       }
-      let activeCfg = cfgOverride ?? cloudCfg;
+      let activeCfg = cfgOverride ?? cloudCfgRef.current;
 
       if (!activeCfg.claveId.trim() || !activeCfg.secreto.trim()) {
         setUltimoMensajeNube('Configura clave_id y secreto para sincronizar con Supabase.');
         return;
       }
 
+      const esJefeCfg = activeCfg.claveId.trim().toUpperCase() === '__JEFE__';
       syncLockRef.current = true;
       setSincronizando(true);
       try {
@@ -162,6 +199,7 @@ export default function App() {
             supabaseUrl: disc.supabaseUrl,
             supabaseAnonKey: disc.supabaseAnonKey,
           };
+          cloudCfgRef.current = activeCfg;
           setCloudCfg(activeCfg);
           guardarCloudConfig(activeCfg);
         }
@@ -173,7 +211,7 @@ export default function App() {
 
         // 1. Download companies and employees
         const [emprRemotas, empRemotos] = await Promise.all([
-          listarEmpresasNube(activeCfg).catch(() => empresas),
+          listarEmpresasNube(activeCfg).catch(() => []),
           listarEmpleadosNube(activeCfg),
         ]);
 
@@ -184,12 +222,14 @@ export default function App() {
         setEmpleados(empRemotos);
         guardarEmpleados(empRemotos);
 
-        // 2. Upload pending own v3 registros (mobile devices never upload correcciones)
+        // 2. Upload pending own v3 registros (mobile devices never upload correcciones; __JEFE__ is read-only)
         let workingRegs = [...registrosRef.current];
         let nextCursors = {...cursorsRef.current};
-        const propiosPendientes = workingRegs
-          .filter((r) => r.equipo_id === identidad.equipo_id && r.hash_ver === 3 && !r.subido)
-          .sort((a, b) => a.seq - b.seq);
+        const propiosPendientes = esJefeCfg
+          ? []
+          : workingRegs
+              .filter((r) => r.equipo_id === identidad.equipo_id && r.hash_ver === 3 && !r.subido)
+              .sort((a, b) => a.seq - b.seq);
 
         let subidosCount = 0;
         let avisoSubida = '';
@@ -222,23 +262,50 @@ export default function App() {
           setUltimoErrorSubida('');
         }
 
-        // 3. Download remote v3 registros and correcciones
-        const [descReg, descCor, dispInfo] = await Promise.all([
-          descargarEventosV3(activeCfg, 'registros', nextCursors.desdeIdRegistros),
-          descargarEventosV3(activeCfg, 'correcciones', nextCursors.desdeIdCorrecciones),
+        // 3. Download remote v3 (and legacy v2 on full resync) registros & correcciones
+        const usarDescargaCompleta =
+          forzarCompleto || esJefeCfg || nextCursors.desdeIdRegistros === 0;
+        const desdeReg = usarDescargaCompleta ? 0 : nextCursors.desdeIdRegistros;
+        const desdeCor = usarDescargaCompleta ? 0 : nextCursors.desdeIdCorrecciones;
+
+        const [descReg, descCor, legReg, legCor, dispInfo] = await Promise.all([
+          descargarEventosV3(activeCfg, 'registros', desdeReg),
+          descargarEventosV3(activeCfg, 'correcciones', desdeCor),
+          usarDescargaCompleta
+            ? descargarEventosLegados(activeCfg, 'registros', 0).catch(() => [])
+            : Promise.resolve([]),
+          usarDescargaCompleta
+            ? descargarEventosLegados(activeCfg, 'correcciones', 0).catch(() => [])
+            : Promise.resolve([]),
           listarDispositivosV3(activeCfg).catch(() => ({
             dispositivos: cargarDispositivos(),
             aprobados: cargarAprobados(),
           })),
         ]);
 
-        const regRemotos = descReg.filas
+        const regRemotosV3 = descReg.filas
           .map(normalizarRegistroRemoto)
           .filter((x): x is RegistroV3 => x !== null);
-        const corRemotas = descCor.filas.map(normalizarCorreccionRemota);
+        const regRemotosLeg = legReg
+          .map(normalizarRegistroRemoto)
+          .filter((x): x is RegistroV3 => x !== null);
+        const corRemotasV3 = descCor.filas.map(normalizarCorreccionRemota);
+        const corRemotasLeg = legCor.map(normalizarCorreccionRemota);
 
-        const mergedRegs = mergeRegistros(workingRegs, regRemotos);
-        const mergedCors = mergeCorrecciones(correccionesRef.current, corRemotas);
+        // On full resync, replace stale remote cache while preserving unsent local clockings
+        const baseRegs = usarDescargaCompleta
+          ? workingRegs.filter((r) => r.equipo_id === identidad.equipo_id && !r.subido)
+          : workingRegs;
+        const baseCors = usarDescargaCompleta ? [] : correccionesRef.current;
+
+        const mergedRegs = mergeRegistros(
+          mergeRegistros(baseRegs, regRemotosV3),
+          regRemotosLeg,
+        );
+        const mergedCors = mergeCorrecciones(
+          mergeCorrecciones(baseCors, corRemotasV3),
+          corRemotasLeg,
+        );
 
         nextCursors = {
           ...nextCursors,
@@ -265,7 +332,7 @@ export default function App() {
         setUltimoMensajeNube(
           avisoSubida
             ? `Descargados ${empCount} empleados · ${avisoSubida}`
-            : `Sincronizado correctamente · ${empCount} empleados · +${subidosCount} subidos · +${regRemotos.length} recibidos`,
+            : `Sincronizado correctamente · ${empCount} empleados · +${subidosCount} subidos · ${mergedRegs.length} marcajes`,
         );
       } catch (err) {
         setUltimoMensajeNube(
@@ -276,17 +343,17 @@ export default function App() {
         setSincronizando(false);
         if (syncRerunRef.current) {
           syncRerunRef.current = false;
-          void sincronizarNube();
+          void sincronizarNube(undefined, false);
         }
       }
     },
-    [cloudCfg, empresas, identidad.equipo_id],
+    [identidad.equipo_id],
   );
 
-  // Automatic sync on mount and when connectivity returns
+  // Automatic full resync on mount and when connectivity returns (heals any stale cursor)
   useEffect(() => {
     if (isOnline && cloudCfg.claveId.trim() && cloudCfg.secreto.trim()) {
-      void sincronizarNube();
+      void sincronizarNube(undefined, true);
     }
   }, [isOnline]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -462,7 +529,7 @@ export default function App() {
             {isStandalone ? (
               <button
                 type="button"
-                onClick={() => void sincronizarNube()}
+                onClick={() => void sincronizarNube(undefined, true)}
                 disabled={sincronizando}
                 aria-label="Sincronizar con la nube"
                 className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg bg-[#0F3D6E] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0B2E54] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
@@ -510,13 +577,14 @@ export default function App() {
             registros={registros}
             correcciones={correcciones}
             esModoJefe={esModoJefe}
+            esClaveJefe={esClaveJefe}
             bloqueadoParaEmpleado={bloqueadoParaEmpleado}
             empleadoFijo={empleadoFijoActivo}
             dispositivoEnrolado={Boolean(dispositivoRemoto && !dispositivoRemoto.revocado_en)}
             pendientesSubir={pendientesSubir}
             ultimoErrorSubida={ultimoErrorSubida}
             sincronizando={sincronizando}
-            onSincronizar={() => sincronizarNube()}
+            onSincronizar={() => sincronizarNube(undefined, true)}
             onCambiarEmpresa={handleCambiarEmpresa}
             onRegistrarMarcaje={handleRegistrarMarcaje}
             onGoToCloud={() => setTab('nube')}
@@ -532,10 +600,11 @@ export default function App() {
             registros={registros}
             correcciones={correcciones}
             esModoJefe={esModoJefe}
+            esClaveJefe={esClaveJefe}
             empleadoFijo={empleadoFijoActivo}
             empleadoAutorizado={empleadoAutorizado}
             onAutorizarEmpleado={setEmpleadoAutorizado}
-            onSincronizar={() => sincronizarNube()}
+            onSincronizar={() => sincronizarNube(undefined, true)}
             sincronizando={sincronizando}
           />
         )}
@@ -555,7 +624,7 @@ export default function App() {
             ultimoErrorSubida={ultimoErrorSubida}
             modoEmpleado={modoEmpleado}
             onGuardarConfig={handleGuardarConfig}
-            onSincronizar={sincronizarNube}
+            onSincronizar={(cfgOvr) => sincronizarNube(cfgOvr, true)}
             onGuardarModoEmpleado={handleActualizarModoEmpleado}
             onBloquearAhora={handleBloquearAhora}
           />

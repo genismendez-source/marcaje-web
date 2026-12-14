@@ -259,9 +259,18 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
     }
   };
 
+  const esClaveJefeActual = (claveId.trim() || cloudCfg.claveId.trim()).toUpperCase() === '__JEFE__';
+
   const handleActivarModoEmpleado = (e: React.FormEvent) => {
     e.preventDefault();
     setMensajeModoEmp('');
+
+    if (esClaveJefeActual) {
+      setMensajeModoEmp(
+        'No se puede activar el Modo Empleado con clave_id = __JEFE__ (es de solo lectura y no permite fichar ni descargar claves de empleados). Importa primero el cloud_secreto.json de la empresa (por ejemplo 001 o 002).',
+      );
+      return;
+    }
 
     const pinTrim = pinAdmin.trim();
     const confirmTrim = pinConfirm.trim();
@@ -513,6 +522,12 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
             </button>
           )}
         </div>
+
+        {esClaveJefeActual && (
+          <p className="mt-4 text-xs font-medium text-amber-950 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
+            Estás conectado como <strong className="font-mono">__JEFE__</strong> (solo lectura). Para configurar un móvil o tablet de trabajador y activar el Modo Empleado, carga primero el <code className="font-mono">cloud_secreto.json</code> de la empresa (por ejemplo <code className="font-mono">001</code> o <code className="font-mono">002</code>).
+          </p>
+        )}
 
         <form onSubmit={handleActivarModoEmpleado} className="mt-4 space-y-4">
           <div>

@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {Download, Eye, EyeOff, Lock, RefreshCw} from 'lucide-react';
 import {
   cargarEventosEfectivos,
@@ -10,7 +10,7 @@ import {
   resumenMensual,
   separarClaveEmpleado,
 } from '../ace/shifts';
-import {verificarClaveEmpleado} from '../ace/crypto';
+import {tieneClaveAlmacenada, verificarClaveEmpleado} from '../ace/crypto';
 import type {
   CloudConfig,
   CorreccionV3,
@@ -26,6 +26,7 @@ interface HistoryViewProps {
   registros: RegistroV3[];
   correcciones: CorreccionV3[];
   esModoJefe: boolean;
+  esClaveJefe: boolean;
   empleadoFijo: string;
   empleadoAutorizado: string | null;
   onAutorizarEmpleado: (empKey: string | null) => void;
@@ -42,6 +43,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   registros,
   correcciones,
   esModoJefe,
+  esClaveJefe,
   empleadoFijo,
   empleadoAutorizado,
   onAutorizarEmpleado,
@@ -60,12 +62,24 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
   // Employee login form state when not in __JEFE__ mode and not yet authenticated
   const [empCod, setEmpCod] = useState(
-    cloudCfg.empresaActiva || (cloudCfg.claveId && !esModoJefe ? cloudCfg.claveId : '001'),
+    cloudCfg.empresaActiva || (cloudCfg.claveId && !esClaveJefe ? cloudCfg.claveId : '001'),
   );
   const [numLocal, setNumLocal] = useState('001');
   const [claveInput, setClaveInput] = useState('');
   const [verClave, setVerClave] = useState(false);
   const [errorAuth, setErrorAuth] = useState('');
+
+  useEffect(() => {
+    if (fijoParts) return;
+    const activas = empresas.filter((e) => !e.eliminada);
+    if (activas.length > 0 && !activas.some((e) => e.codigo === empCod)) {
+      setEmpCod(
+        activas.some((e) => e.codigo === cloudCfg.empresaActiva)
+          ? cloudCfg.empresaActiva
+          : activas[0].codigo,
+      );
+    }
+  }, [empresas, cloudCfg.empresaActiva, empCod, fijoParts]);
 
   const empCodEfectivo = fijoParts ? fijoParts[0] : empCod;
   const numLocalEfectivo = fijoParts ? fijoParts[1] : numLocal;
@@ -157,7 +171,15 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       setErrorAuth(`No existe el empleado ${key}.`);
       return;
     }
-    if (!verificarClaveEmpleado(claveInput.trim(), emp.clave)) {
+    if (!tieneClaveAlmacenada(emp.clave)) {
+      setErrorAuth(
+        esClaveJefe
+          ? 'La sesión está conectada con __JEFE__ (solo lectura), que no descarga contraseñas de empleados. Para acceso de trabajador, configura el cloud_secreto.json de su empresa (por ejemplo 002) en Nube y APK.'
+          : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su contraseña en ACE Windows y sincroniza.',
+      );
+      return;
+    }
+    if (!verificarClaveEmpleado(claveInput, emp.clave)) {
       setErrorAuth('Clave incorrecta.');
       setClaveInput('');
       return;

@@ -240,17 +240,16 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/**
- * Verifies an employee password stored in ACE format:
- * "pbkdf2$<iter>$<salt_hex>$<hash_hex>" (PBKDF2-HMAC-SHA256) or legacy plaintext.
- */
-export function verificarClaveEmpleado(clave: string, almacenado: string): boolean {
-  if (!almacenado || !clave) return false;
-  if (almacenado.startsWith('pbkdf2$')) {
-    const parts = almacenado.split('$');
+export function tieneClaveAlmacenada(almacenado: string | undefined | null): boolean {
+  return Boolean(almacenado && almacenado.trim().length > 0);
+}
+
+function verificarContraAlmacenado(clave: string, stored: string): boolean {
+  if (stored.startsWith('pbkdf2$')) {
+    const parts = stored.split('$');
     if (parts.length !== 4) return false;
     const iter = Number(parts[1]);
-    if (!Number.isFinite(iter) || iter < 1 || iter > 2_000_000) return false;
+    if (!Number.isFinite(iter) || iter < 1 || iter > 5_000_000) return false;
     try {
       const salt = hexToBytes(parts[2]);
       const expectedHex = parts[3].toLowerCase();
@@ -261,7 +260,22 @@ export function verificarClaveEmpleado(clave: string, almacenado: string): boole
       return false;
     }
   }
-  return constantTimeEqual(clave, almacenado);
+  return constantTimeEqual(clave, stored);
+}
+
+/**
+ * Verifies an employee password stored in ACE format:
+ * "pbkdf2$<iter>$<salt_hex>$<hash_hex>" (PBKDF2-HMAC-SHA256) or legacy plaintext.
+ */
+export function verificarClaveEmpleado(clave: string, almacenado: string): boolean {
+  const stored = (almacenado || '').trim();
+  if (!stored || !clave) return false;
+  if (verificarContraAlmacenado(clave, stored)) return true;
+  const trimmed = clave.trim();
+  if (trimmed && trimmed !== clave) {
+    return verificarContraAlmacenado(trimmed, stored);
+  }
+  return false;
 }
 
 const ADMIN_PIN_ITER = 120_000;
