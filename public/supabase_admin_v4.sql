@@ -90,6 +90,36 @@ ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS autor TEXT NOT NULL DEF
 ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_evento TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_anterior TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS recibido_utc TIMESTAMPTZ DEFAULT now();
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS empresa TEXT NOT NULL DEFAULT '';
+
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT table_name, column_name, data_type
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name IN ('correcciones', 'registros')
+      AND column_name <> 'id'
+      AND is_nullable = 'NO'
+      AND column_default IS NULL
+  LOOP
+    IF r.data_type IN ('text', 'character varying', 'character') THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT ''''', r.table_name, r.column_name);
+    ELSIF r.data_type IN ('integer', 'bigint', 'smallint', 'numeric', 'double precision', 'real') THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT 0', r.table_name, r.column_name);
+    ELSIF r.data_type = 'boolean' THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT false', r.table_name, r.column_name);
+    ELSIF r.data_type LIKE 'timestamp%' THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT now()', r.table_name, r.column_name);
+    ELSIF r.data_type = 'date' THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT CURRENT_DATE', r.table_name, r.column_name);
+    ELSIF r.data_type = 'uuid' THEN
+      EXECUTE format('ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT gen_random_uuid()', r.table_name, r.column_name);
+    END IF;
+  END LOOP;
+END $$;
 
 UPDATE public.correcciones SET evento_uuid = NULL WHERE btrim(COALESCE(evento_uuid, '')) = '';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_correcciones_evento_uuid ON public.correcciones (evento_uuid);
@@ -699,16 +729,16 @@ BEGIN
       evento_uuid, equipo_id, seq, firma, hash_ver, ref_uuid, momento_utc,
       timestamp_sellado, timestamp_utc, accion, registro_id, correccion_ref,
       num_empleado, nombre_apellidos, fecha, hora, tipo_registro, motivo,
-      documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+      documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc, empresa
     )
     VALUES (
       v_uuid,
-      NULLIF(btrim(COALESCE(p_correccion->>'equipo_id', '')), ''),
+      btrim(COALESCE(p_correccion->>'equipo_id', '')),
       NULLIF((p_correccion->>'seq')::INTEGER, 0),
-      NULLIF(btrim(COALESCE(p_correccion->>'firma', '')), ''),
+      btrim(COALESCE(p_correccion->>'firma', '')),
       COALESCE((p_correccion->>'hash_ver')::INTEGER, 3),
-      NULLIF(btrim(COALESCE(p_correccion->>'ref_uuid', '')), ''),
-      NULLIF(btrim(COALESCE(p_correccion->>'momento_utc', '')), ''),
+      btrim(COALESCE(p_correccion->>'ref_uuid', '')),
+      COALESCE(NULLIF(btrim(p_correccion->>'momento_utc'), ''), v_recibido),
       COALESCE(NULLIF(btrim(p_correccion->>'timestamp_sellado'), ''), v_recibido),
       COALESCE(NULLIF(btrim(p_correccion->>'timestamp_utc'), ''), v_recibido),
       v_accion,
@@ -725,7 +755,8 @@ BEGIN
       COALESCE(NULLIF(btrim(p_correccion->>'autor'), ''), 'Admin Web'),
       COALESCE(p_correccion->>'hash_evento', ''),
       COALESCE(p_correccion->>'hash_anterior', ''),
-      v_now_utc
+      v_now_utc,
+      v_emp_cod
     )
     RETURNING id INTO v_id;
   END IF;
@@ -1196,14 +1227,14 @@ BEGIN
             INSERT INTO public.correcciones (
               evento_uuid, hash_ver, momento_utc, timestamp_sellado, timestamp_utc,
               accion, num_empleado, nombre_apellidos, fecha, hora, tipo_registro,
-              motivo, documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+              motivo, documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc, empresa
             ) VALUES (
               v_uuid, 2,
               to_char(v_mom_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'),
               v_recibido, v_recibido, 'ALTA', v_emp.num_empleado, v_emp.nombre,
               to_char(v_sal_dt, 'DD/MM/YYYY'), to_char(v_sal_dt, 'HH24:MI:SS'),
               'SALIDA', v_motivo, 'AUTO_NUBE', 0, 'SISTEMA (marcaje automático)',
-              v_hash, 'AUTO_NUBE', v_now_utc
+              v_hash, 'AUTO_NUBE', v_now_utc, v_cod_emp
             );
 
             v_generados := v_generados || jsonb_build_object(
@@ -1268,14 +1299,14 @@ BEGIN
             INSERT INTO public.correcciones (
               evento_uuid, hash_ver, momento_utc, timestamp_sellado, timestamp_utc,
               accion, num_empleado, nombre_apellidos, fecha, hora, tipo_registro,
-              motivo, documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+              motivo, documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc, empresa
             ) VALUES (
               v_uuid, 2,
               to_char(v_mom_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'),
               v_recibido, v_recibido, 'ALTA', v_emp.num_empleado, v_emp.nombre,
               to_char(v_ent_dt, 'DD/MM/YYYY'), to_char(v_ent_dt, 'HH24:MI:SS'),
               'ENTRADA', v_motivo, 'AUTO_NUBE', 0, 'SISTEMA (marcaje automático)',
-              v_hash, 'AUTO_NUBE', v_now_utc
+              v_hash, 'AUTO_NUBE', v_now_utc, v_cod_emp
             );
 
             v_generados := v_generados || jsonb_build_object(
