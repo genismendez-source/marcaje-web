@@ -194,7 +194,11 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
   const sqlEnrolamiento =
     `INSERT INTO _ace_dispositivos (equipo_id, empresa, clave_publica, tipo, nombre)\n` +
     `VALUES ('${identidad.equipo_id}', '${empresaEnrol}', '${identidad.clave_publica_hex}', 'MOVIL', 'Tablet/Móvil ACE')\n` +
-    `ON CONFLICT (equipo_id) DO NOTHING;`;
+    `ON CONFLICT (equipo_id) DO UPDATE SET\n` +
+    `  empresa = EXCLUDED.empresa,\n` +
+    `  clave_publica = EXCLUDED.clave_publica,\n` +
+    `  tipo = EXCLUDED.tipo,\n` +
+    `  revocado_en = NULL;`;
 
   const handleCopiarCodigo = async () => {
     try {
@@ -744,10 +748,16 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
             </div>
           </div>
 
-          {ultimoErrorSubida && (
+          {(ultimoErrorSubida || pendientesSubir > 0) && (
             <div className="mt-3 rounded-xl bg-amber-50 border border-amber-200 p-3 space-y-2">
-              <p className="text-xs font-semibold text-amber-950">Último error al subir marcajes</p>
-              <p className="text-xs text-amber-900 font-mono break-words">{ultimoErrorSubida}</p>
+              <p className="text-xs font-semibold text-amber-950">
+                {ultimoErrorSubida
+                  ? 'Estado de subida de marcajes'
+                  : `${pendientesSubir} marcaje(s) pendiente(s) de subir`}
+              </p>
+              {ultimoErrorSubida && (
+                <p className="text-xs text-amber-900 font-mono break-words">{ultimoErrorSubida}</p>
+              )}
               {pendientesSubir > 0 && (
                 <button
                   type="button"
@@ -756,7 +766,7 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
                   className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-950 disabled:opacity-50 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${sincronizando ? 'animate-spin' : ''}`} />
-                  <span>Reintentar subida ({pendientesSubir})</span>
+                  <span>{sincronizando ? 'Subiendo…' : `Reintentar subida (${pendientesSubir})`}</span>
                 </button>
               )}
             </div>

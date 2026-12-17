@@ -302,6 +302,13 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   );
 
   const sinEmpleadosCargados = Object.keys(empleados).length === 0;
+  const claveCfgNorm = cloudCfg.claveId.trim().toUpperCase();
+  const credencialesEmpresaOk = Boolean(
+    claveCfgNorm &&
+      cloudCfg.secreto.trim() &&
+      claveCfgNorm !== '__JEFE__' &&
+      claveCfgNorm !== '__SUPER__',
+  );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -367,49 +374,63 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
         )}
 
         {/* Device not enrolled or pending upload error guidance */}
-        {!sinEmpleadosCargados && !esModoJefe && (!dispositivoEnrolado || pendientesSubir > 0 || ultimoErrorSubida) && (
-          <div className="mt-5 rounded-xl bg-amber-50 border border-amber-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-0.5 min-w-0">
-              <p className="text-sm font-semibold text-amber-950">
-                {!dispositivoEnrolado
-                  ? bloqueadoParaEmpleado
-                    ? 'Dispositivo pendiente de autorización por el administrador'
-                    : 'Dispositivo pendiente de autorizar en Supabase (_ace_dispositivos)'
-                  : `${pendientesSubir} marcaje(s) pendiente(s) de subir a la nube`}
-              </p>
-              <p className="text-xs text-amber-900 break-words">
-                {bloqueadoParaEmpleado
-                  ? !dispositivoEnrolado
-                    ? 'Tus fichajes quedan guardados y firmados en este dispositivo y se enviarán en cuanto el administrador autorice el terminal.'
-                    : 'Se reintentará la subida automáticamente al recuperar conexión.'
-                  : ultimoErrorSubida
-                    ? `Servidor: ${ultimoErrorSubida}`
-                    : 'Los fichajes quedan guardados y firmados en este dispositivo, pero no aparecerán en ACE Windows hasta enrolar este equipo como tipo MOVIL en _ace_dispositivos.'}
-              </p>
+        {!sinEmpleadosCargados &&
+          !esModoJefe &&
+          (!credencialesEmpresaOk || !dispositivoEnrolado || pendientesSubir > 0 || ultimoErrorSubida) && (
+            <div className="mt-5 rounded-xl bg-amber-50 border border-amber-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <p className="text-sm font-semibold text-amber-950">
+                  {pendientesSubir > 0
+                    ? `${pendientesSubir} marcaje(s) pendiente(s) de subir a la nube`
+                    : !credencialesEmpresaOk
+                      ? 'Falta configurar clave_id y secreto de empresa'
+                      : bloqueadoParaEmpleado
+                        ? 'Dispositivo pendiente de autorización por el administrador'
+                        : 'Dispositivo pendiente de autorizar en Supabase (_ace_dispositivos)'}
+                </p>
+                <p className="text-xs text-amber-900 break-words">
+                  {!credencialesEmpresaOk
+                    ? bloqueadoParaEmpleado
+                      ? 'Avisa al administrador para configurar clave_id y secreto de la empresa en este terminal.'
+                      : 'Los fichajes están guardados en este dispositivo. Introduce el clave_id (p. ej. 001) y secreto de tu empresa en «Nube y APK» para poder subirlos.'
+                    : bloqueadoParaEmpleado
+                      ? !dispositivoEnrolado
+                        ? 'Tus fichajes quedan guardados y firmados en este dispositivo y se enviarán en cuanto el administrador autorice el terminal.'
+                        : 'Se reintentará la subida automáticamente al recuperar conexión.'
+                      : ultimoErrorSubida
+                        ? `Servidor: ${ultimoErrorSubida}`
+                        : !dispositivoEnrolado
+                          ? 'Los fichajes quedan guardados y firmados en este dispositivo, pero no aparecerán en ACE Windows hasta enrolar este equipo como tipo MOVIL en _ace_dispositivos.'
+                          : 'Este terminal ya figura autorizado. Pulsa «Reintentar subida» para enviar ahora los marcajes pendientes a Supabase.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {credencialesEmpresaOk && (pendientesSubir > 0 || !dispositivoEnrolado) && (
+                  <button
+                    type="button"
+                    disabled={sincronizando}
+                    onClick={() => void onSincronizar()}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl border border-amber-400 bg-white text-amber-950 text-xs font-semibold hover:bg-amber-100 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {sincronizando
+                      ? 'Subiendo…'
+                      : pendientesSubir > 0
+                        ? 'Reintentar subida'
+                        : 'Comprobar estado'}
+                  </button>
+                )}
+                {!bloqueadoParaEmpleado && (
+                  <button
+                    type="button"
+                    onClick={onGoToCloud}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {!credencialesEmpresaOk ? 'Configurar nube' : 'Ver código'}
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {pendientesSubir > 0 && (
-                <button
-                  type="button"
-                  disabled={sincronizando}
-                  onClick={() => void onSincronizar()}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-amber-400 bg-white text-amber-950 text-xs font-semibold hover:bg-amber-100 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  {sincronizando ? 'Subiendo…' : 'Reintentar subida'}
-                </button>
-              )}
-              {!bloqueadoParaEmpleado && (
-                <button
-                  type="button"
-                  onClick={onGoToCloud}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Ver código
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+          )}
 
         {esModoJefe && (
           <div className="mt-5 rounded-xl bg-sky-50 border border-sky-200 p-4">

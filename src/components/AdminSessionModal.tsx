@@ -223,7 +223,11 @@ export const AdminSessionModal: React.FC<AdminSessionModalProps> = ({
           return;
         }
         const session = await adminBootstrapEmpresa(cfgEmp, claveAdmin.trim());
-        if (!cloudCfg.claveId || cloudCfg.claveId.toUpperCase() === '__JEFE__') {
+        if (
+          !cloudCfg.claveId.trim() ||
+          !cloudCfg.secreto.trim() ||
+          ['__JEFE__', '__SUPER__'].includes(cloudCfg.claveId.trim().toUpperCase())
+        ) {
           onUpdateCloudCfg(cfgEmp);
         }
         setClaveAdmin('');
@@ -237,7 +241,11 @@ export const AdminSessionModal: React.FC<AdminSessionModalProps> = ({
         return;
       }
       const session = await adminVerificarAcceso(cfgEmp, claveAdmin.trim());
-      if (!cloudCfg.claveId || cloudCfg.claveId.toUpperCase() === '__JEFE__') {
+      if (
+        !cloudCfg.claveId.trim() ||
+        !cloudCfg.secreto.trim() ||
+        ['__JEFE__', '__SUPER__'].includes(cloudCfg.claveId.trim().toUpperCase())
+      ) {
         onUpdateCloudCfg(cfgEmp);
       }
       setClaveAdmin('');

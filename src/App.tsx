@@ -262,9 +262,33 @@ export default function App() {
         const corsNube = rawCors.map(normalizarCorreccionRemota);
 
         if (regsNube.length > 0 || rawRegs.length === 0) {
-          const propiosPendientes = registrosRef.current.filter(
+          let propiosPendientes = registrosRef.current.filter(
             (r) => r.equipo_id === identidad.equipo_id && !r.subido,
           );
+          const curCfg = cloudCfgRef.current;
+          const curKey = curCfg.claveId.trim().toUpperCase();
+          if (propiosPendientes.length > 0) {
+            if (
+              curKey &&
+              curKey !== '__JEFE__' &&
+              curKey !== '__SUPER__' &&
+              curCfg.secreto.trim()
+            ) {
+              try {
+                await subirEventosRegistrosV3(curCfg, propiosPendientes);
+                propiosPendientes = propiosPendientes.map((r) => ({...r, subido: true}));
+                setUltimoErrorSubida('');
+              } catch (uploadErr) {
+                setUltimoErrorSubida(
+                  uploadErr instanceof Error ? uploadErr.message : 'No se pudo subir a Supabase.',
+                );
+              }
+            } else {
+              setUltimoErrorSubida(
+                'Falta configurar el clave_id y secreto de la empresa (cloud_secreto.json) en «Nube y APK» para subir marcajes.',
+              );
+            }
+          }
           const mergedRegs = mergeRegistros(propiosPendientes, regsNube);
           registrosRef.current = mergedRegs;
           setRegistros(mergedRegs);
@@ -292,11 +316,17 @@ export default function App() {
       let activeCfg = cfgOverride ?? cloudCfgRef.current;
 
       if (!activeCfg.claveId.trim() || !activeCfg.secreto.trim()) {
-        setUltimoMensajeNube('Configura clave_id y secreto para sincronizar con Supabase.');
+        const msg =
+          'Falta configurar clave_id y secreto de la empresa (cloud_secreto.json) en «Nube y APK».';
+        setUltimoMensajeNube(msg);
+        setUltimoErrorSubida(msg);
         return;
       }
 
-      const esJefeCfg = activeCfg.claveId.trim().toUpperCase() === '__JEFE__';
+      const claveNorm = activeCfg.claveId.trim().toUpperCase();
+      const esJefeCfg = claveNorm === '__JEFE__';
+      const esSuperCfg = claveNorm === '__SUPER__';
+      const soloLecturaSubida = esJefeCfg || esSuperCfg;
       syncLockRef.current = true;
       setSincronizando(true);
       try {
@@ -313,7 +343,9 @@ export default function App() {
         }
 
         if (!nubeConfigurada(activeCfg)) {
-          setUltimoMensajeNube('Credenciales de nube incompletas.');
+          const msg = 'Credenciales de nube incompletas.';
+          setUltimoMensajeNube(msg);
+          setUltimoErrorSubida(msg);
           return;
         }
 
@@ -333,21 +365,27 @@ export default function App() {
         // 2. Upload pending own v3 registros
         let workingRegs = [...registrosRef.current];
         let nextCursors = {...cursorsRef.current};
-        const propiosPendientes = esJefeCfg
-          ? []
-          : workingRegs
-              .filter((r) => r.equipo_id === identidad.equipo_id && r.hash_ver === 3 && !r.subido)
-              .sort((a, b) => a.seq - b.seq);
+        const propiosPendientesAll = workingRegs
+          .filter((r) => r.equipo_id === identidad.equipo_id && r.hash_ver === 3 && !r.subido)
+          .sort((a, b) => a.seq - b.seq);
+        const propiosPendientes = soloLecturaSubida ? [] : propiosPendientesAll;
 
         let subidosCount = 0;
         let avisoSubida = '';
-        if (propiosPendientes.length > 0) {
+        if (soloLecturaSubida && propiosPendientesAll.length > 0) {
+          const msg = `El perfil ${claveNorm} no puede subir marcajes; configura el clave_id y secreto de tu empresa (ej. 001) en «Nube y APK».`;
+          setUltimoErrorSubida(msg);
+          avisoSubida = msg;
+        } else if (propiosPendientes.length > 0) {
           try {
             const resSubida = await subirEventosRegistrosV3(activeCfg, propiosPendientes);
             const subidosSet = new Set(propiosPendientes.map((r) => r.evento_uuid));
             workingRegs = workingRegs.map((r) =>
               subidosSet.has(r.evento_uuid) ? {...r, subido: true} : r,
             );
+            registrosRef.current = workingRegs;
+            setRegistros(workingRegs);
+            guardarRegistros(workingRegs);
             subidosCount = propiosPendientes.length;
             nextCursors.subidoSeqRegistros = Math.max(
               nextCursors.subidoSeqRegistros,
