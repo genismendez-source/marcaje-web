@@ -30,6 +30,7 @@ interface CloudAndApkViewProps {
   cloudCfg: CloudConfig;
   identidad: IdentidadDispositivo;
   dispositivos: DispositivoNube[];
+  dispositivoEnrolado?: boolean;
   empleados: Record<string, Empleado>;
   registros: RegistroV3[];
   totalEmpleados: number;
@@ -50,6 +51,7 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
   cloudCfg,
   identidad,
   dispositivos,
+  dispositivoEnrolado,
   empleados,
   registros,
   totalEmpleados,
@@ -700,7 +702,7 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
               className={
                 dispositivoRemoto?.revocado_en
                   ? 'text-rose-700'
-                  : dispositivoRemoto
+                  : dispositivoRemoto || dispositivoEnrolado
                     ? 'text-emerald-700'
                     : 'text-amber-700'
               }
@@ -709,7 +711,9 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
                 ? `Revocado (${dispositivoRemoto.revocado_en})`
                 : dispositivoRemoto
                   ? `Enrolado (${dispositivoRemoto.tipo})`
-                  : 'Pendiente de enrolamiento en _ace_dispositivos'}
+                  : dispositivoEnrolado
+                    ? 'Enrolado y autorizado'
+                    : 'Pendiente de enrolamiento en _ace_dispositivos'}
             </strong>
           </p>
 

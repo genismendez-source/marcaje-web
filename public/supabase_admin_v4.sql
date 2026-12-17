@@ -504,7 +504,7 @@ BEGIN
   SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
   FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
 
-  IF v_cod = '' OR v_cod ~ '[\.\s]' OR v_cod LIKE '__%' THEN
+  IF v_cod = '' OR v_cod ~ '[\.\s]' OR left(v_cod, 2) = '__' THEN
     RAISE EXCEPTION 'Código de empresa no válido.';
   END IF;
   IF v_nom = '' AND NOT p_eliminada THEN
@@ -835,7 +835,7 @@ BEGIN
   SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
   FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
 
-  IF v_target LIKE '__EMPRESA__:%' THEN
+  IF left(v_target, 12) = '__EMPRESA__:' THEN
     v_emp := upper(split_part(v_target, ':', 2));
   ELSE
     v_emp := upper(split_part(v_target, '.', 1));

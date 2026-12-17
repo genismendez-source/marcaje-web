@@ -97,6 +97,7 @@ export default function App() {
   const [registros, setRegistros] = useState<RegistroV3[]>(() => cargarRegistros());
   const [correcciones, setCorrecciones] = useState<CorreccionV3[]>(() => cargarCorrecciones());
   const [dispositivos, setDispositivos] = useState<DispositivoNube[]>(() => cargarDispositivos());
+  const [aprobados, setAprobados] = useState<string[]>(() => cargarAprobados());
   const [festivos, setFestivos] = useState<FestivoNube[]>(() => cargarFestivos());
   const [reglasEmpresa, setReglasEmpresa] = useState<ReglaEmpresaNube[]>(() => cargarReglasEmpresa());
   const [adminsConfigurados, setAdminsConfigurados] = useState<AdminCredencialResumen[]>([]);
@@ -176,6 +177,11 @@ export default function App() {
     [dispositivos, identidad.equipo_id],
   );
 
+  const dispositivoEnrolado = Boolean(
+    (dispositivoRemoto && !dispositivoRemoto.revocado_en) ||
+      (!dispositivoRemoto?.revocado_en && aprobados.includes(identidad.equipo_id)),
+  );
+
   const pendientesSubir = useMemo(
     () =>
       registros.filter(
@@ -249,6 +255,11 @@ export default function App() {
         guardarEmpleados(panel.empleados);
         setDispositivos(panel.dispositivos);
         guardarDispositivos(panel.dispositivos);
+        const aprobPanel = panel.dispositivos
+          .filter((d) => !d.revocado_en)
+          .map((d) => d.equipo_id);
+        setAprobados(aprobPanel);
+        guardarAprobados(aprobPanel);
         setFestivos(panel.festivos);
         guardarFestivos(panel.festivos);
         setReglasEmpresa(panel.reglas);
@@ -386,6 +397,14 @@ export default function App() {
             registrosRef.current = workingRegs;
             setRegistros(workingRegs);
             guardarRegistros(workingRegs);
+            if (!resSubida.rechazados) {
+              const prevAp = cargarAprobados();
+              if (!prevAp.includes(identidad.equipo_id)) {
+                const nextAp = [...prevAp, identidad.equipo_id];
+                setAprobados(nextAp);
+                guardarAprobados(nextAp);
+              }
+            }
             subidosCount = propiosPendientes.length;
             nextCursors.subidoSeqRegistros = Math.max(
               nextCursors.subidoSeqRegistros,
@@ -496,7 +515,14 @@ export default function App() {
         guardarCorrecciones(mergedCors);
         setDispositivos(dispInfo.dispositivos);
         guardarDispositivos(dispInfo.dispositivos);
-        guardarAprobados(dispInfo.aprobados);
+        const aprobMerged = Array.from(
+          new Set([
+            ...dispInfo.aprobados,
+            ...dispInfo.dispositivos.filter((d) => !d.revocado_en).map((d) => d.equipo_id),
+          ]),
+        );
+        setAprobados(aprobMerged);
+        guardarAprobados(aprobMerged);
         setCursors(nextCursors);
         guardarSyncCursors(nextCursors);
 
@@ -527,6 +553,44 @@ export default function App() {
       void sincronizarNube(undefined, true);
     }
   }, [isOnline]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      void navigator.storage.persist().catch(() => false);
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || !e.key.startsWith('ace_movil_')) return;
+      if (e.key === 'ace_movil_cloud_cfg_v1') {
+        const next = cargarCloudConfig();
+        cloudCfgRef.current = next;
+        setCloudCfg(next);
+      } else if (e.key === 'ace_movil_dispositivos_v3') {
+        setDispositivos(cargarDispositivos());
+      } else if (e.key === 'ace_movil_aprobados_v3') {
+        setAprobados(cargarAprobados());
+      } else if (e.key === 'ace_movil_empresas_v1') {
+        setEmpresas(cargarEmpresas());
+      } else if (e.key === 'ace_movil_empleados_v1') {
+        setEmpleados(cargarEmpleados());
+      } else if (e.key === 'ace_movil_registros_v3') {
+        const next = cargarRegistros();
+        registrosRef.current = next;
+        setRegistros(next);
+      } else if (e.key === 'ace_movil_correcciones_v3') {
+        const next = cargarCorrecciones();
+        correccionesRef.current = next;
+        setCorrecciones(next);
+      } else if (e.key === 'ace_movil_festivos_v4') {
+        setFestivos(cargarFestivos());
+      } else if (e.key === 'ace_movil_reglas_v4') {
+        setReglasEmpresa(cargarReglasEmpresa());
+      } else if (e.key === 'ace_movil_modo_empleado_v1') {
+        setModoEmpleado(cargarModoEmpleado());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   useEffect(() => {
     if (!isOnline || pendientesSubir === 0 || !cloudCfg.claveId.trim() || !cloudCfg.secreto.trim()) {
@@ -775,7 +839,7 @@ export default function App() {
             esClaveJefe={esClaveJefe}
             bloqueadoParaEmpleado={bloqueadoParaEmpleado}
             empleadoFijo={empleadoFijoActivo}
-            dispositivoEnrolado={Boolean(dispositivoRemoto && !dispositivoRemoto.revocado_en)}
+            dispositivoEnrolado={dispositivoEnrolado}
             pendientesSubir={pendientesSubir}
             ultimoErrorSubida={ultimoErrorSubida}
             sincronizando={sincronizando}
@@ -847,6 +911,7 @@ export default function App() {
             cloudCfg={cloudCfg}
             identidad={identidad}
             dispositivos={dispositivos}
+            dispositivoEnrolado={dispositivoEnrolado}
             empleados={empleados}
             registros={registros}
             totalEmpleados={Object.keys(empleados).length}
