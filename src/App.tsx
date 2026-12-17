@@ -1,12 +1,15 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Clock, Cloud, History, Lock, RefreshCw, WifiOff} from 'lucide-react';
+import {Clock, Cloud, History, Lock, RefreshCw, SlidersHorizontal, WifiOff} from 'lucide-react';
 import {
+  adminListarEventos,
+  adminObtenerPanel,
   descargarEventosLegados,
   descargarEventosV3,
   descubrirDesdeGithub,
   listarDispositivosV3,
   listarEmpleadosNube,
   listarEmpresasNube,
+  listarReglasYFestivosNube,
   normalizarCorreccionRemota,
   normalizarRegistroRemoto,
   nubeConfigurada,
@@ -21,9 +24,11 @@ import {
   cargarDispositivos,
   cargarEmpleados,
   cargarEmpresas,
+  cargarFestivos,
   cargarModoEmpleado,
   cargarOCrearIdentidad,
   cargarRegistros,
+  cargarReglasEmpresa,
   cargarSyncCursors,
   guardarAprobados,
   guardarCloudConfig,
@@ -31,8 +36,10 @@ import {
   guardarDispositivos,
   guardarEmpleados,
   guardarEmpresas,
+  guardarFestivos,
   guardarModoEmpleado,
   guardarRegistros,
+  guardarReglasEmpresa,
   guardarSyncCursors,
   mergeCorrecciones,
   mergeRegistros,
@@ -40,24 +47,31 @@ import {
 import {
   GENESIS,
   TRANSICIONES,
+  type AdminCredencialResumen,
+  type AdminSession,
+  type AuditoriaNube,
   type CloudConfig,
   type CorreccionV3,
   type DispositivoNube,
   type Empleado,
   type Empresa,
+  type FestivoNube,
   type ModoEmpleadoConfig,
   type RegistroV3,
+  type ReglaEmpresaNube,
   type SyncCursors,
   type TipoRegistro,
 } from './ace/types';
+import {AdminSessionModal} from './components/AdminSessionModal';
 import {AdminUnlockModal} from './components/AdminUnlockModal';
 import {ClockingView} from './components/ClockingView';
 import {CloudAndApkView} from './components/CloudAndApkView';
 import {HistoryView} from './components/HistoryView';
+import {ManagementView} from './components/ManagementView';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 
-type TabId = 'fichar' | 'consultar' | 'nube';
+type TabId = 'fichar' | 'consultar' | 'gestion' | 'nube';
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -68,11 +82,25 @@ export default function App() {
   const [modoEmpleado, setModoEmpleado] = useState<ModoEmpleadoConfig>(() => cargarModoEmpleado());
   const [adminDesbloqueado, setAdminDesbloqueado] = useState(false);
   const [mostrarModalAdmin, setMostrarModalAdmin] = useState(false);
+
+  // Admin Management Session (strictly in React memory, never persisted)
+  const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
+  const [mostrarModalGestion, setMostrarModalGestion] = useState(false);
+  const [prefillCorreccion, setPrefillCorreccion] = useState<{
+    numEmpleado: string;
+    refUuid?: string;
+    registroId?: number | null;
+  } | null>(null);
+
   const [empresas, setEmpresas] = useState<Empresa[]>(() => cargarEmpresas());
   const [empleados, setEmpleados] = useState<Record<string, Empleado>>(() => cargarEmpleados());
   const [registros, setRegistros] = useState<RegistroV3[]>(() => cargarRegistros());
   const [correcciones, setCorrecciones] = useState<CorreccionV3[]>(() => cargarCorrecciones());
   const [dispositivos, setDispositivos] = useState<DispositivoNube[]>(() => cargarDispositivos());
+  const [festivos, setFestivos] = useState<FestivoNube[]>(() => cargarFestivos());
+  const [reglasEmpresa, setReglasEmpresa] = useState<ReglaEmpresaNube[]>(() => cargarReglasEmpresa());
+  const [adminsConfigurados, setAdminsConfigurados] = useState<AdminCredencialResumen[]>([]);
+  const [auditoria, setAuditoria] = useState<AuditoriaNube[]>([]);
   const [cursors, setCursors] = useState<SyncCursors>(() => cargarSyncCursors());
 
   const [empleadoAutorizado, setEmpleadoAutorizado] = useState<string | null>(null);
@@ -97,12 +125,36 @@ export default function App() {
   const esModoJefe = esClaveJefe && !bloqueadoParaEmpleado;
   const empleadoFijoActivo = bloqueadoParaEmpleado ? modoEmpleado.empleadoFijo : '';
 
+  const resolverCfgParaAdmin = useCallback((sess: AdminSession): CloudConfig => {
+    const base = cloudCfgRef.current;
+    if (sess.rol === '__SUPER__') {
+      return {
+        ...base,
+        claveId: '__SUPER__',
+        secreto: sess.adminClave,
+      };
+    }
+    return {
+      ...base,
+      claveId: sess.nubeClaveId || sess.empresaAlcance || base.claveId,
+      secreto: sess.nubeSecreto || base.secreto,
+    };
+  }, []);
+
+  const cloudCfgAdmin = useMemo(
+    () => (adminSession ? resolverCfgParaAdmin(adminSession) : cloudCfg),
+    [adminSession, resolverCfgParaAdmin, cloudCfg],
+  );
+
   const handleActualizarModoEmpleado = useCallback(
     (next: ModoEmpleadoConfig, bloquearAhora = false) => {
       setModoEmpleado(next);
       guardarModoEmpleado(next);
       if (bloquearAhora) {
         setAdminDesbloqueado(false);
+        setAdminSession(null);
+        setMostrarModalGestion(false);
+        setPrefillCorreccion(null);
         setEmpleadoAutorizado(null);
         setTab('fichar');
       }
@@ -112,6 +164,9 @@ export default function App() {
 
   const handleBloquearAhora = useCallback(() => {
     setAdminDesbloqueado(false);
+    setAdminSession(null);
+    setMostrarModalGestion(false);
+    setPrefillCorreccion(null);
     setEmpleadoAutorizado(null);
     setTab('fichar');
   }, []);
@@ -137,7 +192,6 @@ export default function App() {
       setCloudCfg(nextCfg);
       guardarCloudConfig(nextCfg);
 
-      // Switching company / __JEFE__ requires resetting download cursors and stale remote caches
       if (prevKey !== nextKey) {
         const soloPendientesLocales = registrosRef.current.filter(
           (r) => r.equipo_id === identidad.equipo_id && !r.subido,
@@ -174,6 +228,61 @@ export default function App() {
     [handleGuardarConfig],
   );
 
+  const refrescarPanelAdmin = useCallback(
+    async (sessionOverride?: AdminSession) => {
+      const sess = sessionOverride ?? adminSession;
+      if (!sess) return;
+      const cfgAdmin = resolverCfgParaAdmin(sess);
+      setSincronizando(true);
+      try {
+        const [panel, rawRegs, rawCors] = await Promise.all([
+          adminObtenerPanel(cfgAdmin, sess),
+          adminListarEventos(cfgAdmin, sess, 'registros').catch(() => []),
+          adminListarEventos(cfgAdmin, sess, 'correcciones').catch(() => []),
+        ]);
+
+        if (panel.empresas.length > 0) {
+          setEmpresas(panel.empresas);
+          guardarEmpresas(panel.empresas);
+        }
+        setEmpleados(panel.empleados);
+        guardarEmpleados(panel.empleados);
+        setDispositivos(panel.dispositivos);
+        guardarDispositivos(panel.dispositivos);
+        setFestivos(panel.festivos);
+        guardarFestivos(panel.festivos);
+        setReglasEmpresa(panel.reglas);
+        guardarReglasEmpresa(panel.reglas);
+        setAdminsConfigurados(panel.admins_configurados);
+        setAuditoria(panel.auditoria);
+
+        const regsNube = rawRegs
+          .map(normalizarRegistroRemoto)
+          .filter((x): x is RegistroV3 => x !== null);
+        const corsNube = rawCors.map(normalizarCorreccionRemota);
+
+        if (regsNube.length > 0 || rawRegs.length === 0) {
+          const propiosPendientes = registrosRef.current.filter(
+            (r) => r.equipo_id === identidad.equipo_id && !r.subido,
+          );
+          const mergedRegs = mergeRegistros(propiosPendientes, regsNube);
+          registrosRef.current = mergedRegs;
+          setRegistros(mergedRegs);
+          guardarRegistros(mergedRegs);
+        }
+        if (corsNube.length > 0 || rawCors.length === 0) {
+          const mergedCors = mergeCorrecciones([], corsNube);
+          correccionesRef.current = mergedCors;
+          setCorrecciones(mergedCors);
+          guardarCorrecciones(mergedCors);
+        }
+      } finally {
+        setSincronizando(false);
+      }
+    },
+    [adminSession, identidad.equipo_id, resolverCfgParaAdmin],
+  );
+
   const sincronizarNube = useCallback(
     async (cfgOverride?: CloudConfig, forzarCompleto = false) => {
       if (syncLockRef.current) {
@@ -191,7 +300,6 @@ export default function App() {
       syncLockRef.current = true;
       setSincronizando(true);
       try {
-        // Auto-discover URL & anon key from GitHub if missing
         if (!activeCfg.supabaseUrl || activeCfg.supabaseAnonKey.length <= 20) {
           const disc = await descubrirDesdeGithub();
           activeCfg = {
@@ -222,7 +330,7 @@ export default function App() {
         setEmpleados(empRemotos);
         guardarEmpleados(empRemotos);
 
-        // 2. Upload pending own v3 registros (mobile devices never upload correcciones; __JEFE__ is read-only)
+        // 2. Upload pending own v3 registros
         let workingRegs = [...registrosRef.current];
         let nextCursors = {...cursorsRef.current};
         const propiosPendientes = esJefeCfg
@@ -262,7 +370,7 @@ export default function App() {
           setUltimoErrorSubida('');
         }
 
-        // 3. Download remote v3 (and legacy v2 on full resync) registros & correcciones
+        // 3. Download remote v3 (and legacy v2) eventos, dispositivos & optional v4 reglas/festivos
         const usarDescargaCompleta =
           forzarCompleto || esJefeCfg || nextCursors.desdeIdRegistros === 0;
         const desdeReg = usarDescargaCompleta ? 0 : nextCursors.desdeIdRegistros;
@@ -271,7 +379,7 @@ export default function App() {
           .filter((e) => !e.eliminada)
           .map((e) => e.codigo);
 
-        const [descReg, descCor, legReg, legCor, dispInfo] = await Promise.all([
+        const [descReg, descCor, legReg, legCor, dispInfo, v4Info] = await Promise.all([
           descargarEventosV3(activeCfg, 'registros', desdeReg).catch(() => ({
             filas: [] as Array<Record<string, unknown>>,
             nuevoDesdeId: desdeReg,
@@ -290,7 +398,25 @@ export default function App() {
             dispositivos: cargarDispositivos(),
             aprobados: cargarAprobados(),
           })),
+          listarReglasYFestivosNube(activeCfg).catch(() => null),
         ]);
+
+        if (v4Info) {
+          setFestivos(v4Info.festivos);
+          guardarFestivos(v4Info.festivos);
+          setReglasEmpresa(v4Info.reglas);
+          guardarReglasEmpresa(v4Info.reglas);
+          const empCodAct = activeCfg.empresaActiva || activeCfg.claveId.trim().toUpperCase();
+          const reglaEmp =
+            v4Info.reglas.find((r) => r.empresa === empCodAct) ??
+            v4Info.reglas.find((r) => r.empresa === '__GLOBAL__');
+          if (reglaEmp && reglaEmp.pausa_computa !== activeCfg.pausaComputaComoTrabajo) {
+            const cfgConRegla = {...activeCfg, pausaComputaComoTrabajo: reglaEmp.pausa_computa};
+            cloudCfgRef.current = cfgConRegla;
+            setCloudCfg(cfgConRegla);
+            guardarCloudConfig(cfgConRegla);
+          }
+        }
 
         const regRemotosV3 = descReg.filas
           .map(normalizarRegistroRemoto)
@@ -301,7 +427,6 @@ export default function App() {
         const corRemotasV3 = descCor.filas.map(normalizarCorreccionRemota);
         const corRemotasLeg = legCor.map(normalizarCorreccionRemota);
 
-        // On full resync, replace stale remote cache while preserving unsent local clockings
         const baseRegs = usarDescargaCompleta
           ? workingRegs.filter((r) => r.equipo_id === identidad.equipo_id && !r.subido)
           : workingRegs;
@@ -359,14 +484,12 @@ export default function App() {
     [identidad.equipo_id],
   );
 
-  // Automatic full resync on mount and when connectivity returns (heals any stale cursor)
   useEffect(() => {
     if (isOnline && cloudCfg.claveId.trim() && cloudCfg.secreto.trim()) {
       void sincronizarNube(undefined, true);
     }
   }, [isOnline]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Automatic retry every 30s while there are pending uploads (mirrors NUBE_REINTENTO_S in Windows ACE)
   useEffect(() => {
     if (!isOnline || pendientesSubir === 0 || !cloudCfg.claveId.trim() || !cloudCfg.secreto.trim()) {
       return;
@@ -408,7 +531,7 @@ export default function App() {
         return {
           ok: false,
           error:
-            'Tu última jornada quedó sin cerrar (superó las 16 h). El administrador debe regularizarla desde el PC antes de volver a fichar.',
+            'Tu última jornada quedó sin cerrar (superó las 16 h). Un administrador debe regularizarla desde Gestión o ACE PC antes de volver a fichar.',
         };
       }
       if (!TRANSICIONES[estado].includes(tipo)) {
@@ -424,7 +547,6 @@ export default function App() {
         };
       }
 
-      // Own device chain continuity & backward-clock protection (ace_dispositivo.py)
       const propios = registrosRef.current
         .filter((r) => r.equipo_id === identidad.equipo_id && r.hash_ver === 3)
         .sort((a, b) => b.seq - a.seq);
@@ -436,7 +558,7 @@ export default function App() {
           return {
             ok: false,
             error:
-              'El reloj del teléfono está atrasado respecto al último marcaje guardado en este dispositivo. Ajusta la fecha y hora automática.',
+              'El reloj del dispositivo está atrasado respecto al último marcaje guardado. Ajusta la fecha y hora automática.',
           };
         }
       }
@@ -483,6 +605,25 @@ export default function App() {
     ],
   );
 
+  const abrirPestanaGestion = useCallback(() => {
+    if (bloqueadoParaEmpleado) return;
+    if (!adminSession) {
+      setMostrarModalGestion(true);
+      return;
+    }
+    setTab('gestion');
+  }, [bloqueadoParaEmpleado, adminSession]);
+
+  const handleAdminAutenticado = useCallback(
+    (sess: AdminSession) => {
+      setAdminSession(sess);
+      setMostrarModalGestion(false);
+      setTab('gestion');
+      void refrescarPanelAdmin(sess);
+    },
+    [refrescarPanelAdmin],
+  );
+
   const navItems: Array<{id: TabId; label: string; icon: typeof Clock}> = bloqueadoParaEmpleado
     ? [
         {id: 'fichar', label: 'Fichar', icon: Clock},
@@ -491,10 +632,12 @@ export default function App() {
     : [
         {id: 'fichar', label: 'Fichar', icon: Clock},
         {id: 'consultar', label: 'Consultar', icon: History},
+        {id: 'gestion', label: 'Gestión', icon: SlidersHorizontal},
         {id: 'nube', label: 'Nube y APK', icon: Cloud},
       ];
 
-  const activeTab: TabId = bloqueadoParaEmpleado && tab === 'nube' ? 'fichar' : tab;
+  const activeTab: TabId =
+    bloqueadoParaEmpleado && (tab === 'nube' || tab === 'gestion') ? 'fichar' : tab;
 
   const isStandalone =
     typeof window !== 'undefined' &&
@@ -504,7 +647,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       {/* Top Bar: strict 3-zone contract */}
-      <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200">
+      <header className="print:hidden sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200">
         <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
           <button
             type="button"
@@ -521,7 +664,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id)}
+                  onClick={() => {
+                    if (item.id === 'gestion') abrirPestanaGestion();
+                    else setTab(item.id);
+                  }}
                   className={`py-1 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
                     active
                       ? 'text-[#0F3D6E] border-[#0F3D6E]'
@@ -538,7 +684,9 @@ export default function App() {
             {isStandalone ? (
               <button
                 type="button"
-                onClick={() => void sincronizarNube(undefined, true)}
+                onClick={() =>
+                  adminSession ? void refrescarPanelAdmin() : void sincronizarNube(undefined, true)
+                }
                 disabled={sincronizando}
                 aria-label="Sincronizar con la nube"
                 className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg bg-[#0F3D6E] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0B2E54] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
@@ -556,16 +704,16 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 pb-24 md:pb-10">
         {!isOnline && (
-          <div className="mb-4 rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 flex items-center gap-2.5 text-xs font-medium text-amber-950">
+          <div className="no-print mb-4 rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 flex items-center gap-2.5 text-xs font-medium text-amber-950">
             <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
             <span>
-              Sin conexión a Internet. Los marcajes se firman y guardan en el teléfono y se subirán automáticamente al recuperar red.
+              Sin conexión a Internet. Los marcajes se firman y guardan en el dispositivo y se subirán automáticamente al recuperar red.
             </span>
           </div>
         )}
 
         {modoEmpleado.activo && adminDesbloqueado && (
-          <div className="mb-4 rounded-xl bg-sky-50 border border-sky-200 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-medium text-sky-950">
+          <div className="no-print mb-4 rounded-xl bg-sky-50 border border-sky-200 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-medium text-sky-950">
             <span>Sesión de administrador desbloqueada temporalmente.</span>
             <button
               type="button"
@@ -612,9 +760,47 @@ export default function App() {
             esClaveJefe={esClaveJefe}
             empleadoFijo={empleadoFijoActivo}
             empleadoAutorizado={empleadoAutorizado}
+            puedeVerTodoAdmin={Boolean(adminSession)}
+            empresaScopeAdmin={adminSession?.rol === 'EMPRESA' ? adminSession.empresaAlcance : null}
+            puedeCorregir={Boolean(adminSession)}
+            onSolicitarCorreccion={(info) => {
+              setPrefillCorreccion(info);
+              if (adminSession) setTab('gestion');
+              else setMostrarModalGestion(true);
+            }}
             onAutorizarEmpleado={setEmpleadoAutorizado}
-            onSincronizar={() => sincronizarNube(undefined, true)}
+            onSincronizar={() =>
+              adminSession ? refrescarPanelAdmin() : sincronizarNube(undefined, true)
+            }
             sincronizando={sincronizando}
+          />
+        )}
+
+        {activeTab === 'gestion' && !bloqueadoParaEmpleado && adminSession && (
+          <ManagementView
+            session={adminSession}
+            cloudCfgAdmin={cloudCfgAdmin}
+            identidad={identidad}
+            empresas={empresas}
+            empleados={empleados}
+            registros={registros}
+            correcciones={correcciones}
+            dispositivos={dispositivos}
+            festivos={festivos}
+            reglas={reglasEmpresa}
+            adminsConfigurados={adminsConfigurados}
+            auditoria={auditoria}
+            sincronizando={sincronizando}
+            prefillCorreccion={prefillCorreccion}
+            onClearPrefillCorreccion={() => setPrefillCorreccion(null)}
+            onRefrescarPanel={() => refrescarPanelAdmin()}
+            onCerrarSesion={() => {
+              setAdminSession(null);
+              setAdminsConfigurados([]);
+              setAuditoria([]);
+              setPrefillCorreccion(null);
+              setTab('fichar');
+            }}
           />
         )}
 
@@ -636,11 +822,12 @@ export default function App() {
             onSincronizar={(cfgOvr) => sincronizarNube(cfgOvr, true)}
             onGuardarModoEmpleado={handleActualizarModoEmpleado}
             onBloquearAhora={handleBloquearAhora}
+            onAbrirGestion={abrirPestanaGestion}
           />
         )}
 
         {bloqueadoParaEmpleado && (
-          <div className="mt-8 pt-4 border-t border-slate-200/80 flex items-center justify-between gap-4 text-xs text-slate-500">
+          <div className="no-print mt-8 pt-4 border-t border-slate-200/80 flex items-center justify-between gap-4 text-xs text-slate-500">
             <span>Modo empleado activo · configuración protegida</span>
             <button
               type="button"
@@ -666,12 +853,20 @@ export default function App() {
         onClose={() => setMostrarModalAdmin(false)}
       />
 
-      {/* Mobile Fixed Bottom Navigation Bar (Android 16 Thumb-Zone Ergonomics) */}
+      <AdminSessionModal
+        open={mostrarModalGestion}
+        cloudCfg={cloudCfg}
+        onUpdateCloudCfg={handleGuardarConfig}
+        onAuthenticated={handleAdminAutenticado}
+        onClose={() => setMostrarModalGestion(false)}
+      />
+
+      {/* Mobile Fixed Bottom Navigation Bar */}
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+        className="print:hidden md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
       >
-        <div className={`grid ${bloqueadoParaEmpleado ? 'grid-cols-2' : 'grid-cols-3'} h-16`}>
+        <div className={`grid ${bloqueadoParaEmpleado ? 'grid-cols-2' : 'grid-cols-4'} h-16`}>
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -679,7 +874,10 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  if (item.id === 'gestion') abrirPestanaGestion();
+                  else setTab(item.id);
+                }}
                 className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
                   active ? 'text-[#0F3D6E]' : 'text-slate-500 hover:text-slate-800'
                 }`}
@@ -696,3 +894,4 @@ export default function App() {
     </div>
   );
 }
+

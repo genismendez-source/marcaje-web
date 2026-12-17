@@ -8,6 +8,7 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Unlock,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ interface CloudAndApkViewProps {
   onSincronizar: (cfgOverride?: CloudConfig) => Promise<void>;
   onGuardarModoEmpleado: (next: ModoEmpleadoConfig, bloquearAhora: boolean) => void;
   onBloquearAhora: () => void;
+  onAbrirGestion?: () => void;
 }
 
 export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
@@ -61,6 +63,7 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
   onSincronizar,
   onGuardarModoEmpleado,
   onBloquearAhora,
+  onAbrirGestion,
 }) => {
   const [url, setUrl] = useState(cloudCfg.supabaseUrl);
   const [anonKey, setAnonKey] = useState(cloudCfg.supabaseAnonKey);
@@ -619,6 +622,38 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
 
       {/* Right: Device Identity (Ed25519) & Android 16 APK Export */}
       <aside className="lg:col-span-5 space-y-5">
+        {onAbrirGestion && (
+          <section className="bg-white rounded-2xl border border-slate-200 p-5">
+            <div className="flex items-center gap-2.5">
+              <SlidersHorizontal className="w-5 h-5 text-[#0F3D6E]" />
+              <h2 className="text-sm font-bold text-slate-900">
+                Gestión Web (iOS, Mac, Android y PC)
+              </h2>
+            </div>
+            <p className="mt-2 text-xs text-slate-600 leading-relaxed">
+              Gestiona empresas, empleados, correcciones Ed25519, festivos, enrolamiento y marcaje automático en la nube sin depender de Windows. Accede como <strong>Superusuario</strong> (<code className="font-mono">__SUPER__</code>) o como <strong>Admin de Empresa</strong>.
+            </p>
+            <div className="mt-3.5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={onAbrirGestion}
+                className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-[#0F3D6E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0B2E54] cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Abrir panel de Gestión</span>
+              </button>
+              <a
+                href="./supabase_admin_v4.sql"
+                download="supabase_admin_v4.sql"
+                className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>SQL Supabase v4</span>
+              </a>
+            </div>
+          </section>
+        )}
+
         {/* Android 16 APK & PWA Installation Card */}
         <section className="bg-white rounded-2xl border border-slate-200 p-5">
           <div className="flex items-center gap-2.5">
@@ -626,7 +661,7 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
             <h2 className="text-sm font-bold text-slate-900">Android 16 (API 36) · App y APK</h2>
           </div>
           <p className="mt-2 text-xs text-slate-600 leading-relaxed">
-            Puedes instalar esta app directamente en Android 16 como aplicación independiente sin barra de navegador, o descargar el proyecto nativo Kotlin + Jetpack Compose (targetSdk 36) listo para compilar el archivo <code className="font-mono">.apk</code> en Android Studio o GitHub Actions.
+            Puedes instalar esta app en iOS, Android, macOS o PC como aplicación independiente sin barra de navegador, o descargar el proyecto nativo Kotlin + Jetpack Compose (targetSdk 36) listo para compilar el archivo <code className="font-mono">.apk</code> en Android Studio o GitHub Actions.
           </p>
 
           <div className="mt-4 space-y-2.5">

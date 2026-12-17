@@ -22,6 +22,8 @@ const KEYS = {
   DISPOSITIVOS: 'ace_movil_dispositivos_v3',
   APROBADOS: 'ace_movil_aprobados_v3',
   CURSORS: 'ace_movil_sync_cursors_v3',
+  FESTIVOS: 'ace_movil_festivos_v4',
+  REGLAS: 'ace_movil_reglas_v4',
 } as const;
 
 function readJson<T>(key: string, fallback: T): T {
@@ -143,6 +145,22 @@ export function cargarSyncCursors(): SyncCursors {
 
 export function guardarSyncCursors(cursors: SyncCursors): void {
   writeJson(KEYS.CURSORS, cursors);
+}
+
+export function cargarFestivos(): import('./types').FestivoNube[] {
+  return readJson<import('./types').FestivoNube[]>(KEYS.FESTIVOS, []);
+}
+
+export function guardarFestivos(festivos: import('./types').FestivoNube[]): void {
+  writeJson(KEYS.FESTIVOS, festivos);
+}
+
+export function cargarReglasEmpresa(): import('./types').ReglaEmpresaNube[] {
+  return readJson<import('./types').ReglaEmpresaNube[]>(KEYS.REGLAS, []);
+}
+
+export function guardarReglasEmpresa(reglas: import('./types').ReglaEmpresaNube[]): void {
+  writeJson(KEYS.REGLAS, reglas);
 }
 
 export function mergeRegistros(locales: RegistroV3[], remotos: RegistroV3[]): RegistroV3[] {

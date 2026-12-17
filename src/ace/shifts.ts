@@ -572,3 +572,68 @@ export function exportarFilasCsv(filas: FilaJornada[]): string {
   }
   return '\uFEFF' + lines.join('\r\n');
 }
+
+export function exportarMensualCsv(resumen: ResumenMensual[]): string {
+  const cabecera = [
+    'Mes',
+    'Nº Empleado',
+    'Nombre y Apellidos',
+    'Días trabajados',
+    'Total Horas',
+    'Horas Extra',
+    'Días con Incidencias',
+  ];
+  const lines = [cabecera.map(csvSeguro).join(';')];
+  for (const r of resumen) {
+    lines.push(
+      [
+        r.mes,
+        r.num,
+        r.nombre,
+        String(r.dias),
+        fmtHm(r.trabajo_s),
+        r.extra_definido ? fmtHm(r.extra_s) : '—',
+        String(r.incidencias),
+      ]
+        .map(csvSeguro)
+        .join(';'),
+    );
+  }
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export function exportarEventosCsv(eventos: EventoEfectivo[]): string {
+  const cabecera = [
+    'Fecha',
+    'Hora',
+    'Tipo',
+    'Nº Empleado',
+    'Nombre y Apellidos',
+    'Origen',
+    'Equipo ID',
+    'Secuencia',
+    'UUID',
+    'Hash SHA-256',
+  ];
+  const lines = [cabecera.map(csvSeguro).join(';')];
+  for (const ev of eventos) {
+    lines.push(
+      [
+        dateKeyFromDate(ev.dt).split('-').reverse().join('/'),
+        ev.dt.toTimeString().slice(0, 8),
+        ev.tipo,
+        ev.num,
+        ev.nombre,
+        ev.origen,
+        ev.equipo_id ?? '',
+        ev.seq != null ? String(ev.seq) : '',
+        ev.evento_uuid ?? '',
+        ev.hash_evento ?? '',
+      ]
+        .map(csvSeguro)
+        .join(';'),
+    );
+  }
+  return '\uFEFF' + lines.join('\r\n');
+}
+

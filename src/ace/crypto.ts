@@ -290,3 +290,287 @@ export function generarHashPinAdmin(pin: string): string {
   const derived = pbkdf2(sha256, utf8ToBytes(pin), salt, {c: ADMIN_PIN_ITER, dkLen: 32});
   return `pbkdf2$${ADMIN_PIN_ITER}$${bytesToHex(salt)}$${bytesToHex(derived)}`;
 }
+
+export function extraCorreccion(params: {
+  fecha: string;
+  hora: string;
+  nombre: string;
+  motivo: string;
+  documento: string;
+  conforme: number;
+  autor: string;
+}): string {
+  return JSON.stringify([
+    params.fecha,
+    params.hora,
+    params.nombre,
+    params.motivo,
+    params.documento,
+    params.conforme,
+    params.autor,
+  ]);
+}
+
+export function payloadCanonicoCorreccion(params: {
+  equipo_id: string;
+  seq: number;
+  evento_uuid: string;
+  hash_anterior: string;
+  empleado: string;
+  tipo: string;
+  accion: string;
+  ref_uuid: string;
+  momento_utc: string;
+  sellado_utc: string;
+  extra: string;
+}): string {
+  return JSON.stringify([
+    'v3',
+    'correcciones',
+    params.equipo_id,
+    params.seq,
+    params.evento_uuid,
+    params.hash_anterior,
+    params.empleado,
+    params.tipo,
+    params.accion,
+    params.ref_uuid,
+    params.momento_utc,
+    params.sellado_utc,
+    params.extra,
+  ]);
+}
+
+export function crearCorreccionFirmadaV3(params: {
+  identidad: IdentidadDispositivo;
+  seqAnterior: number;
+  hashAnterior: string;
+  accion: 'ALTA' | 'ANULAR' | 'MODIFICAR';
+  numEmpleado: string;
+  nombre: string;
+  fecha: string;
+  hora: string;
+  tipoRegistro: string;
+  motivo: string;
+  documento: string;
+  conforme: boolean;
+  autor: string;
+  refUuid?: string;
+  registroId?: number | null;
+  correccionRef?: number | null;
+  momentoUtc?: string;
+  ahora?: Date;
+}): import('./types').CorreccionV3 {
+  const ahora = params.ahora ?? new Date();
+  const utc = formatIsoUtcSeconds(ahora);
+  const ts = formatIsoLocalSeconds(ahora);
+  const seq = params.seqAnterior + 1;
+  const hash_anterior = params.seqAnterior > 0 ? params.hashAnterior : GENESIS;
+  const evento_uuid = generarUuidV4();
+  const ref_uuid = (params.refUuid ?? '').trim();
+  const momento_utc = (params.momentoUtc ?? '').trim() || utc;
+  const conformeNum = params.conforme ? 1 : 0;
+
+  const extra = extraCorreccion({
+    fecha: params.fecha,
+    hora: params.hora,
+    nombre: params.nombre,
+    motivo: params.motivo,
+    documento: params.documento,
+    conforme: conformeNum,
+    autor: params.autor,
+  });
+
+  const canon = payloadCanonicoCorreccion({
+    equipo_id: params.identidad.equipo_id,
+    seq,
+    evento_uuid,
+    hash_anterior,
+    empleado: params.numEmpleado,
+    tipo: params.tipoRegistro,
+    accion: params.accion,
+    ref_uuid,
+    momento_utc,
+    sellado_utc: ts,
+    extra,
+  });
+
+  const payloadBytes = utf8ToBytes(canon);
+  const hash_evento = bytesToHex(sha256(payloadBytes));
+  const privBytes = hexToBytes(params.identidad.clave_privada_hex);
+  const firma = bytesToHex(ed.sign(payloadBytes, privBytes));
+
+  return {
+    evento_uuid,
+    equipo_id: params.identidad.equipo_id,
+    seq,
+    firma,
+    hash_ver: HASH_VER,
+    ref_uuid,
+    momento_utc,
+    timestamp_sellado: ts,
+    timestamp_utc: utc,
+    accion: params.accion,
+    registro_id: params.registroId ?? null,
+    correccion_ref: params.correccionRef ?? null,
+    num_empleado: params.numEmpleado,
+    nombre_apellidos: params.nombre,
+    fecha: params.fecha,
+    hora: params.hora,
+    tipo_registro: params.tipoRegistro,
+    motivo: params.motivo,
+    documento: params.documento,
+    conforme_trabajador: conformeNum,
+    autor: params.autor,
+    hash_evento,
+    hash_anterior,
+  };
+}
+
+export function verificarCorreccionV3(
+  corr: import('./types').CorreccionV3,
+  clavePublicaHex: string,
+): boolean {
+  try {
+    if (!corr.equipo_id || !corr.seq || !corr.evento_uuid || !corr.firma || !corr.hash_evento) {
+      return false;
+    }
+    const extra = extraCorreccion({
+      fecha: corr.fecha,
+      hora: corr.hora,
+      nombre: corr.nombre_apellidos,
+      motivo: corr.motivo,
+      documento: corr.documento,
+      conforme: corr.conforme_trabajador ?? 0,
+      autor: corr.autor,
+    });
+    const canon = payloadCanonicoCorreccion({
+      equipo_id: corr.equipo_id,
+      seq: corr.seq,
+      evento_uuid: corr.evento_uuid,
+      hash_anterior: corr.hash_anterior,
+      empleado: corr.num_empleado,
+      tipo: corr.tipo_registro,
+      accion: corr.accion,
+      ref_uuid: corr.ref_uuid ?? '',
+      momento_utc: corr.momento_utc || corr.timestamp_utc,
+      sellado_utc: corr.timestamp_sellado,
+      extra,
+    });
+    const bytes = utf8ToBytes(canon);
+    const hashCalc = bytesToHex(sha256(bytes));
+    if (hashCalc !== corr.hash_evento) return false;
+    return ed.verify(hexToBytes(corr.firma), bytes, hexToBytes(clavePublicaHex));
+  } catch {
+    return false;
+  }
+}
+
+export function verificarIntegridadSistema(params: {
+  registros: RegistroV3[];
+  correcciones: import('./types').CorreccionV3[];
+  dispositivos: import('./types').DispositivoNube[];
+  identidadLocal?: IdentidadDispositivo;
+}): import('./types').IntegridadInforme {
+  const graves: import('./types').IntegridadIncidencia[] = [];
+  const avisos: import('./types').IntegridadIncidencia[] = [];
+
+  const pubPorEquipo = new Map<string, string>();
+  for (const d of params.dispositivos) {
+    if (d.equipo_id && d.clave_publica) {
+      pubPorEquipo.set(d.equipo_id, d.clave_publica);
+    }
+  }
+  if (params.identidadLocal) {
+    pubPorEquipo.set(params.identidadLocal.equipo_id, params.identidadLocal.clave_publica_hex);
+  }
+
+  const regsV3 = params.registros.filter((r) => r.hash_ver === 3 && r.equipo_id);
+  const corrsV3 = params.correcciones.filter((c) => c.hash_ver === 3 && c.equipo_id);
+  const totalLegado =
+    params.registros.length - regsV3.length + (params.correcciones.length - corrsV3.length);
+
+  const equiposVistos = new Set<string>();
+
+  const verificarCadena = <
+    T extends {
+      equipo_id?: string;
+      seq?: number;
+      hash_anterior: string;
+      hash_evento: string;
+      firma?: string;
+      evento_uuid?: string;
+    },
+  >(
+    tabla: 'registros' | 'correcciones',
+    items: T[],
+    verificarFirma: (item: T, pub: string) => boolean,
+  ) => {
+    const porEquipo = new Map<string, T[]>();
+    for (const item of items) {
+      const eq = item.equipo_id || '';
+      if (!eq) continue;
+      equiposVistos.add(eq);
+      const list = porEquipo.get(eq);
+      if (list) list.push(item);
+      else porEquipo.set(eq, [item]);
+    }
+
+    for (const [eq, lista] of porEquipo.entries()) {
+      const pub = pubPorEquipo.get(eq);
+      if (!pub) {
+        avisos.push({
+          gravedad: 'AVISO',
+          codigo: 'EQUIPO_NO_ENROLADO',
+          detalle: `${tabla}: ${lista.length} evento(s) del equipo ${eq.slice(0, 8)}… sin clave pública registrada en _ace_dispositivos.`,
+        });
+      }
+      const ordenados = [...lista].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+      let prevHash = GENESIS;
+      let expectedSeq = 1;
+      for (const ev of ordenados) {
+        const seq = ev.seq ?? 0;
+        if (seq !== expectedSeq) {
+          avisos.push({
+            gravedad: 'AVISO',
+            codigo: 'HUECO_SECUENCIA',
+            detalle: `${tabla} (${eq.slice(0, 8)}…): esperado seq #${expectedSeq}, encontrado #${seq}.`,
+          });
+          expectedSeq = seq;
+        }
+        if (ev.hash_anterior !== prevHash && expectedSeq > 1) {
+          graves.push({
+            gravedad: 'GRAVE',
+            codigo: 'CADENA_ROTA',
+            detalle: `${tabla} (${eq.slice(0, 8)}… seq #${seq}): hash_anterior no enlaza con el evento previo.`,
+          });
+        }
+        if (pub && ev.firma) {
+          if (!verificarFirma(ev, pub)) {
+            graves.push({
+              gravedad: 'GRAVE',
+              codigo: 'FIRMA_INVALIDA',
+              detalle: `${tabla} (${eq.slice(0, 8)}… seq #${seq}): firma Ed25519 o hash SHA-256 inválido.`,
+            });
+          }
+        }
+        prevHash = ev.hash_evento;
+        expectedSeq += 1;
+      }
+    }
+  };
+
+  verificarCadena('registros', regsV3, (r, pub) => verificarRegistroV3(r, pub));
+  verificarCadena('correcciones', corrsV3, (c, pub) => verificarCorreccionV3(c, pub));
+
+  return {
+    totalRegistrosV3: regsV3.length,
+    totalCorreccionesV3: corrsV3.length,
+    totalLegado,
+    dispositivosVerificados: equiposVistos.size,
+    graves,
+    avisos,
+    generadoUtc: formatIsoUtcSeconds(new Date()),
+  };
+}
+

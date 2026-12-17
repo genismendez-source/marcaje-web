@@ -1,0 +1,1336 @@
+-- ============================================================================
+-- ACE CONTROL HORARIO LEGAL v4 - SCRIPT DE ADMINISTRACIÓN MULTIPLATAFORMA
+-- Compatible con Web/PWA (iOS, macOS, Android, Linux, Windows) y ACE PC v3
+-- ============================================================================
+-- INSTRUCCIONES:
+-- 1. Cambia 'PON_AQUI_TU_SECRETO_SUPER_SEGURO' en el paso 2 por tu clave secreta
+--    de Superusuario (guárdala en lugar seguro; nunca la pongas en móviles).
+-- 2. Copia y pega TODO este script en Supabase -> SQL Editor -> Run.
+-- 3. (Opcional) Si quieres marcaje automático 24/7 sin ningún PC Windows,
+--    habilita pg_cron en Supabase (Database -> Extensions) y ejecuta el paso 9.
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. Tablas auxiliares de administración multiempresa, festivos, reglas y auditoría
+CREATE TABLE IF NOT EXISTS public._ace_admin_credenciales (
+  rol TEXT PRIMARY KEY, -- '__SUPER__' o código de empresa ('001', '002', ...)
+  secreto_hash TEXT NOT NULL,
+  nombre_etiqueta TEXT NOT NULL DEFAULT '',
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public._ace_festivos (
+  num_empleado TEXT NOT NULL, -- '001.001' o '__EMPRESA__:001'
+  fecha TEXT NOT NULL,        -- 'DD/MM/AAAA'
+  empresa TEXT NOT NULL,
+  descripcion TEXT NOT NULL DEFAULT '',
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (num_empleado, fecha)
+);
+
+CREATE TABLE IF NOT EXISTS public._ace_reglas_empresa (
+  empresa TEXT PRIMARY KEY, -- '__GLOBAL__' o código de empresa ('001', ...)
+  auto_marcaje_activo BOOLEAN NOT NULL DEFAULT true,
+  auto_marcaje_tolerancia_min INTEGER NOT NULL DEFAULT 15,
+  auto_marcaje_dias INTEGER[] NOT NULL DEFAULT ARRAY[0,1,2,3,4], -- 0=Lun .. 6=Dom
+  pausa_computa BOOLEAN NOT NULL DEFAULT false,
+  fuera_horario_margen_min INTEGER NOT NULL DEFAULT 15,
+  zona_horaria TEXT NOT NULL DEFAULT 'Europe/Madrid',
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public._ace_auditoria (
+  id BIGSERIAL PRIMARY KEY,
+  momento_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+  empresa TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  accion TEXT NOT NULL,
+  detalle TEXT NOT NULL DEFAULT ''
+);
+
+ALTER TABLE public._ace_admin_credenciales ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public._ace_festivos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public._ace_reglas_empresa ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public._ace_auditoria ENABLE ROW LEVEL SECURITY;
+
+-- Asegurar columnas modernas en empresas y empleados si hubiera un esquema previo
+ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS activa BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS icono_png_b64 TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS actualizado TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS eliminada BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS marcaje_auto BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS tolerancia_min INTEGER;
+
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS departamento TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS jornada TEXT NOT NULL DEFAULT 'Normal';
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS horario_manana TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS horario_tarde TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS jornada_horas DOUBLE PRECISION DEFAULT 8;
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS clave TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS marcaje_auto BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS empresa TEXT NOT NULL DEFAULT '001';
+ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS actualizado TEXT NOT NULL DEFAULT '';
+
+-- 2. Credencial inicial de SUPERUSUARIO (__SUPER__)
+-- IMPORTANTE: Sustituye PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar.
+-- Si ya existe __SUPER__, esta sentencia NO la sobrescribe.
+INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta)
+VALUES (
+  '__SUPER__',
+  crypt('PON_AQUI_TU_SECRETO_SUPER_SEGURO', gen_salt('bf', 10)),
+  'Superusuario Global'
+)
+ON CONFLICT (rol) DO NOTHING;
+
+-- Reglas globales por defecto
+INSERT INTO public._ace_reglas_empresa (empresa)
+VALUES ('__GLOBAL__')
+ON CONFLICT (empresa) DO NOTHING;
+
+-- 3. Funciones internas de validación segura
+CREATE OR REPLACE FUNCTION public._ace_validar_empresa_nube(
+  p_clave_id TEXT,
+  p_secreto TEXT
+) RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  -- Delega la validación del secreto de empresa a las RPCs existentes de ACE
+  PERFORM 1 FROM public.ace_listar_empresas(p_clave_id, p_secreto) LIMIT 1;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._ace_resolver_admin(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT DEFAULT ''
+) RETURNS TABLE (rol_admin TEXT, empresa_alcance TEXT)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_sec TEXT := btrim(COALESCE(p_secreto, ''));
+  v_adm TEXT := btrim(COALESCE(p_admin_clave, ''));
+  v_hash TEXT;
+BEGIN
+  IF v_cid = '__SUPER__' THEN
+    SELECT secreto_hash INTO v_hash
+    FROM public._ace_admin_credenciales
+    WHERE rol = '__SUPER__';
+
+    IF v_hash IS NULL THEN
+      RAISE EXCEPTION 'El rol __SUPER__ aún no está inicializado en _ace_admin_credenciales.';
+    END IF;
+
+    IF (v_sec <> '' AND crypt(v_sec, v_hash) = v_hash)
+       OR (v_adm <> '' AND crypt(v_adm, v_hash) = v_hash) THEN
+      RETURN QUERY SELECT '__SUPER__'::TEXT, NULL::TEXT;
+      RETURN;
+    END IF;
+
+    RAISE EXCEPTION 'Secreto de Superusuario incorrecto.';
+  END IF;
+
+  IF v_cid = '' OR v_cid = '__JEFE__' THEN
+    RAISE EXCEPTION 'El perfil % no tiene permisos de administración.', COALESCE(NULLIF(v_cid, ''), 'vacío');
+  END IF;
+
+  -- Primero comprobar que el dispositivo conoce el secreto válido de su empresa
+  PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
+
+  -- Después comprobar la contraseña de administrador independiente de esa empresa
+  SELECT secreto_hash INTO v_hash
+  FROM public._ace_admin_credenciales
+  WHERE rol = v_cid;
+
+  IF v_hash IS NULL THEN
+    RAISE EXCEPTION 'Esta empresa aún no tiene contraseña de administrador configurada.';
+  END IF;
+
+  IF v_adm = '' OR crypt(v_adm, v_hash) <> v_hash THEN
+    RAISE EXCEPTION 'Contraseña de administrador de empresa incorrecta.';
+  END IF;
+
+  RETURN QUERY SELECT 'EMPRESA'::TEXT, v_cid;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._ace_registrar_auditoria_sql(
+  p_empresa TEXT,
+  p_actor TEXT,
+  p_accion TEXT,
+  p_detalle TEXT DEFAULT ''
+) RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  INSERT INTO public._ace_auditoria (empresa, actor, accion, detalle)
+  VALUES (COALESCE(NULLIF(btrim(p_empresa), ''), '__GLOBAL__'), btrim(p_actor), btrim(p_accion), COALESCE(p_detalle, ''));
+END;
+$$;
+
+-- 4. RPCs públicas de estado y verificación de acceso administrativo
+CREATE OR REPLACE FUNCTION public.ace_admin_estado_acceso(
+  p_clave_id TEXT,
+  p_secreto TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_super_ok BOOLEAN;
+  v_emp_configurada BOOLEAN := false;
+BEGIN
+  SELECT EXISTS(SELECT 1 FROM public._ace_admin_credenciales WHERE rol = '__SUPER__')
+    INTO v_super_ok;
+
+  IF v_cid <> '' AND v_cid NOT IN ('__SUPER__', '__JEFE__') THEN
+    PERFORM public._ace_validar_empresa_nube(v_cid, btrim(COALESCE(p_secreto, '')));
+    SELECT EXISTS(SELECT 1 FROM public._ace_admin_credenciales WHERE rol = v_cid)
+      INTO v_emp_configurada;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'v4_disponible', true,
+    'super_configurado', v_super_ok,
+    'empresa_admin_configurado', v_emp_configurada
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_bootstrap_empresa(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave_nueva TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_nueva TEXT := btrim(COALESCE(p_admin_clave_nueva, ''));
+BEGIN
+  IF v_cid = '' OR v_cid IN ('__SUPER__', '__JEFE__') THEN
+    RAISE EXCEPTION 'Código de empresa no válido para alta de administrador.';
+  END IF;
+  IF length(v_nueva) < 6 THEN
+    RAISE EXCEPTION 'La contraseña de administrador debe tener al menos 6 caracteres.';
+  END IF;
+
+  PERFORM public._ace_validar_empresa_nube(v_cid, btrim(COALESCE(p_secreto, '')));
+
+  IF EXISTS (SELECT 1 FROM public._ace_admin_credenciales WHERE rol = v_cid) THEN
+    RAISE EXCEPTION 'Esta empresa ya tiene administrador configurado. Inicia sesión o pide al Superusuario que la restablezca.';
+  END IF;
+
+  INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta, actualizado)
+  VALUES (v_cid, crypt(v_nueva, gen_salt('bf', 10)), 'Administrador ' || v_cid, now());
+
+  PERFORM public._ace_registrar_auditoria_sql(v_cid, 'ADMIN:' || v_cid, 'ALTA_ADMIN_EMPRESA', 'Activación inicial de administrador web');
+
+  RETURN jsonb_build_object('ok', true, 'rol', 'EMPRESA', 'empresa', v_cid);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_verificar(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT DEFAULT ''
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_emp TEXT;
+  v_etq TEXT;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_emp
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  SELECT nombre_etiqueta INTO v_etq
+  FROM public._ace_admin_credenciales
+  WHERE rol = CASE WHEN v_rol = '__SUPER__' THEN '__SUPER__' ELSE v_emp END;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'rol', v_rol,
+    'empresa', v_emp,
+    'etiqueta', COALESCE(v_etq, '')
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_credencial_empresa(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_empresa_objetivo TEXT,
+  p_nueva_clave_admin TEXT,
+  p_etiqueta TEXT DEFAULT ''
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_target TEXT := upper(btrim(COALESCE(p_empresa_objetivo, '')));
+  v_nueva TEXT := btrim(COALESCE(p_nueva_clave_admin, ''));
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_target = '' THEN
+    RAISE EXCEPTION 'Indica la empresa o __SUPER__.';
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_target <> v_alc THEN
+    RAISE EXCEPTION 'Solo puedes cambiar la contraseña de tu propia empresa.';
+  END IF;
+  IF length(v_nueva) < 6 THEN
+    RAISE EXCEPTION 'La contraseña debe tener al menos 6 caracteres.';
+  END IF;
+
+  INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta, actualizado)
+  VALUES (v_target, crypt(v_nueva, gen_salt('bf', 10)), COALESCE(NULLIF(btrim(p_etiqueta), ''), 'Admin ' || v_target), now())
+  ON CONFLICT (rol) DO UPDATE SET
+    secreto_hash = EXCLUDED.secreto_hash,
+    nombre_etiqueta = CASE WHEN btrim(p_etiqueta) <> '' THEN btrim(p_etiqueta) ELSE _ace_admin_credenciales.nombre_etiqueta END,
+    actualizado = now();
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    CASE WHEN v_target = '__SUPER__' THEN '__GLOBAL__' ELSE v_target END,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'CAMBIO_CLAVE_ADMIN',
+    'Actualizada credencial de acceso para ' || v_target
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- 5. Lectura unificada de datos para Panel de Gestión y sincronización ligera de reglas/festivos
+CREATE OR REPLACE FUNCTION public.ace_listar_reglas_y_festivos(
+  p_clave_id TEXT,
+  p_secreto TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_es_global BOOLEAN := (v_cid IN ('__JEFE__', '__SUPER__'));
+BEGIN
+  IF v_cid = '__SUPER__' THEN
+    PERFORM 1 FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_secreto);
+  ELSE
+    PERFORM public._ace_validar_empresa_nube(v_cid, btrim(COALESCE(p_secreto, '')));
+  END IF;
+
+  RETURN jsonb_build_object(
+    'festivos', COALESCE((
+      SELECT jsonb_agg(to_jsonb(f) ORDER BY f.empresa, f.num_empleado, f.fecha)
+      FROM public._ace_festivos f
+      WHERE v_es_global OR f.empresa = v_cid
+    ), '[]'::jsonb),
+    'reglas', COALESCE((
+      SELECT jsonb_agg(to_jsonb(r) ORDER BY r.empresa)
+      FROM public._ace_reglas_empresa r
+      WHERE v_es_global OR r.empresa IN (v_cid, '__GLOBAL__')
+    ), '[]'::jsonb)
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_obtener_panel(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT DEFAULT '',
+  p_empresa_filtro TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT := NULLIF(upper(btrim(COALESCE(p_empresa_filtro, ''))), '');
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    v_emp := v_alc;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'rol', v_rol,
+    'empresa_alcance', v_alc,
+    'empresas', COALESCE((
+      SELECT jsonb_agg(to_jsonb(e) ORDER BY e.codigo)
+      FROM public.empresas e
+      WHERE (v_emp IS NULL OR e.codigo = v_emp)
+    ), '[]'::jsonb),
+    'empleados', COALESCE((
+      SELECT jsonb_agg(to_jsonb(emp) ORDER BY emp.num_empleado)
+      FROM public.empleados emp
+      WHERE (v_emp IS NULL OR emp.empresa = v_emp OR split_part(emp.num_empleado, '.', 1) = v_emp)
+    ), '[]'::jsonb),
+    'dispositivos', COALESCE((
+      SELECT jsonb_agg(to_jsonb(d) ORDER BY d.tipo, d.empresa, d.equipo_id)
+      FROM public._ace_dispositivos d
+      WHERE (v_emp IS NULL OR d.empresa = v_emp)
+    ), '[]'::jsonb),
+    'festivos', COALESCE((
+      SELECT jsonb_agg(to_jsonb(f) ORDER BY f.empresa, f.num_empleado, f.fecha)
+      FROM public._ace_festivos f
+      WHERE (v_emp IS NULL OR f.empresa = v_emp)
+    ), '[]'::jsonb),
+    'reglas', COALESCE((
+      SELECT jsonb_agg(to_jsonb(r) ORDER BY r.empresa)
+      FROM public._ace_reglas_empresa r
+      WHERE (v_emp IS NULL OR r.empresa IN (v_emp, '__GLOBAL__'))
+    ), '[]'::jsonb),
+    'admins_configurados', COALESCE((
+      SELECT jsonb_agg(jsonb_build_object('rol', c.rol, 'nombre_etiqueta', c.nombre_etiqueta, 'actualizado', c.actualizado) ORDER BY c.rol)
+      FROM public._ace_admin_credenciales c
+      WHERE (v_rol = '__SUPER__' OR c.rol = v_alc)
+    ), '[]'::jsonb),
+    'auditoria', COALESCE((
+      SELECT jsonb_agg(t) FROM (
+        SELECT a.id, a.momento_utc, a.empresa, a.actor, a.accion, a.detalle
+        FROM public._ace_auditoria a
+        WHERE (v_emp IS NULL OR a.empresa IN (v_emp, '__GLOBAL__'))
+        ORDER BY a.id DESC
+        LIMIT 200
+      ) t
+    ), '[]'::jsonb)
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_listar_eventos(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT DEFAULT '',
+  p_tabla TEXT DEFAULT 'registros',
+  p_desde_id BIGINT DEFAULT 0,
+  p_limite INTEGER DEFAULT 500,
+  p_empresa_filtro TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT := NULLIF(upper(btrim(COALESCE(p_empresa_filtro, ''))), '');
+  v_lim INTEGER := LEAST(GREATEST(COALESCE(p_limite, 500), 1), 1000);
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    v_emp := v_alc;
+  END IF;
+
+  IF p_tabla = 'correcciones' THEN
+    RETURN COALESCE((
+      SELECT jsonb_agg(t) FROM (
+        SELECT c.*
+        FROM public.correcciones c
+        WHERE c.id > COALESCE(p_desde_id, 0)
+          AND (v_emp IS NULL OR split_part(c.num_empleado, '.', 1) = v_emp)
+        ORDER BY c.id ASC
+        LIMIT v_lim
+      ) t
+    ), '[]'::jsonb);
+  END IF;
+
+  RETURN COALESCE((
+    SELECT jsonb_agg(t) FROM (
+      SELECT r.*
+      FROM public.registros r
+      WHERE r.id > COALESCE(p_desde_id, 0)
+        AND (v_emp IS NULL OR split_part(r.num_empleado, '.', 1) = v_emp)
+      ORDER BY r.id ASC
+      LIMIT v_lim
+    ) t
+  ), '[]'::jsonb);
+END;
+$$;
+
+-- 6. Escritura de Empresas, Empleados, Correcciones, Dispositivos, Festivos y Reglas
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_empresa(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_codigo TEXT,
+  p_nombre TEXT,
+  p_activa BOOLEAN DEFAULT true,
+  p_marcaje_auto BOOLEAN DEFAULT true,
+  p_tolerancia_min INTEGER DEFAULT NULL,
+  p_icono_png_b64 TEXT DEFAULT '',
+  p_eliminada BOOLEAN DEFAULT false
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_cod TEXT := upper(btrim(COALESCE(p_codigo, '')));
+  v_nom TEXT := btrim(COALESCE(p_nombre, ''));
+  v_now TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
+  v_existe BOOLEAN;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_cod = '' OR v_cod ~ '[\.\s]' OR v_cod LIKE '__%' THEN
+    RAISE EXCEPTION 'Código de empresa no válido.';
+  END IF;
+  IF v_nom = '' AND NOT p_eliminada THEN
+    RAISE EXCEPTION 'El nombre de la empresa es obligatorio.';
+  END IF;
+
+  SELECT EXISTS(SELECT 1 FROM public.empresas WHERE codigo = v_cod) INTO v_existe;
+
+  IF v_rol <> '__SUPER__' THEN
+    IF v_cod <> v_alc THEN
+      RAISE EXCEPTION 'Solo el Superusuario puede gestionar otras empresas.';
+    END IF;
+    IF NOT v_existe THEN
+      RAISE EXCEPTION 'Solo el Superusuario puede dar de alta nuevas empresas.';
+    END IF;
+    IF p_eliminada THEN
+      RAISE EXCEPTION 'Solo el Superusuario puede eliminar una empresa.';
+    END IF;
+  END IF;
+
+  INSERT INTO public.empresas (codigo, nombre, activa, icono_png_b64, actualizado, eliminada, marcaje_auto, tolerancia_min)
+  VALUES (v_cod, v_nom, COALESCE(p_activa, true), COALESCE(p_icono_png_b64, ''), v_now, COALESCE(p_eliminada, false), COALESCE(p_marcaje_auto, true), p_tolerancia_min)
+  ON CONFLICT (codigo) DO UPDATE SET
+    nombre = CASE WHEN EXCLUDED.nombre <> '' THEN EXCLUDED.nombre ELSE empresas.nombre END,
+    activa = EXCLUDED.activa,
+    icono_png_b64 = EXCLUDED.icono_png_b64,
+    actualizado = EXCLUDED.actualizado,
+    eliminada = EXCLUDED.eliminada,
+    marcaje_auto = EXCLUDED.marcaje_auto,
+    tolerancia_min = EXCLUDED.tolerancia_min;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_cod,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    CASE WHEN p_eliminada THEN 'BAJA_EMPRESA' WHEN v_existe THEN 'EDITAR_EMPRESA' ELSE 'ALTA_EMPRESA' END,
+    v_cod || ' - ' || v_nom
+  );
+
+  RETURN jsonb_build_object('ok', true, 'codigo', v_cod, 'actualizado', v_now);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_empleado(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_num_empleado TEXT,
+  p_nombre TEXT,
+  p_departamento TEXT DEFAULT '',
+  p_jornada TEXT DEFAULT 'Normal',
+  p_horario_manana TEXT DEFAULT '',
+  p_horario_tarde TEXT DEFAULT '',
+  p_jornada_horas DOUBLE PRECISION DEFAULT 8,
+  p_clave TEXT DEFAULT '',
+  p_activo BOOLEAN DEFAULT true,
+  p_marcaje_auto BOOLEAN DEFAULT true
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_num TEXT := btrim(COALESCE(p_num_empleado, ''));
+  v_emp_cod TEXT := upper(split_part(v_num, '.', 1));
+  v_local TEXT := split_part(v_num, '.', 2);
+  v_nom TEXT := btrim(COALESCE(p_nombre, ''));
+  v_now TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
+  v_clave_actual TEXT;
+  v_clave_final TEXT;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_emp_cod = '' OR v_local = '' OR position('.' in v_num) = 0 THEN
+    RAISE EXCEPTION 'El código de empleado debe tener el formato EMPRESA.NUM (ej. 001.001).';
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_emp_cod <> v_alc THEN
+    RAISE EXCEPTION 'No tienes permiso para modificar empleados de la empresa %.', v_emp_cod;
+  END IF;
+  IF v_nom = '' THEN
+    RAISE EXCEPTION 'El nombre y apellidos del empleado son obligatorios.';
+  END IF;
+
+  SELECT clave INTO v_clave_actual FROM public.empleados WHERE num_empleado = v_num;
+  v_clave_final := COALESCE(NULLIF(btrim(p_clave), ''), v_clave_actual, '');
+
+  INSERT INTO public.empleados (
+    num_empleado, nombre, departamento, jornada, horario_manana, horario_tarde,
+    jornada_horas, clave, activo, marcaje_auto, empresa, actualizado
+  )
+  VALUES (
+    v_num, v_nom, btrim(COALESCE(p_departamento, '')), COALESCE(NULLIF(btrim(p_jornada), ''), 'Normal'),
+    btrim(COALESCE(p_horario_manana, '')), btrim(COALESCE(p_horario_tarde, '')),
+    COALESCE(p_jornada_horas, 8), v_clave_final, COALESCE(p_activo, true), COALESCE(p_marcaje_auto, true),
+    v_emp_cod, v_now
+  )
+  ON CONFLICT (num_empleado) DO UPDATE SET
+    nombre = EXCLUDED.nombre,
+    departamento = EXCLUDED.departamento,
+    jornada = EXCLUDED.jornada,
+    horario_manana = EXCLUDED.horario_manana,
+    horario_tarde = EXCLUDED.horario_tarde,
+    jornada_horas = EXCLUDED.jornada_horas,
+    clave = EXCLUDED.clave,
+    activo = EXCLUDED.activo,
+    marcaje_auto = EXCLUDED.marcaje_auto,
+    empresa = EXCLUDED.empresa,
+    actualizado = EXCLUDED.actualizado;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp_cod,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    CASE WHEN v_clave_actual IS NULL THEN 'ALTA_EMPLEADO' ELSE 'EDITAR_EMPLEADO' END,
+    v_num || ' - ' || v_nom
+  );
+
+  RETURN jsonb_build_object('ok', true, 'num_empleado', v_num, 'actualizado', v_now);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_correccion(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_correccion JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_num TEXT := btrim(COALESCE(p_correccion->>'num_empleado', ''));
+  v_emp_cod TEXT := upper(split_part(v_num, '.', 1));
+  v_accion TEXT := upper(btrim(COALESCE(p_correccion->>'accion', '')));
+  v_motivo TEXT := btrim(COALESCE(p_correccion->>'motivo', ''));
+  v_uuid TEXT := btrim(COALESCE(p_correccion->>'evento_uuid', ''));
+  v_id BIGINT;
+  v_now_utc TIMESTAMPTZ := now();
+  v_recibido TEXT := to_char(v_now_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_num = '' OR v_emp_cod = '' THEN
+    RAISE EXCEPTION 'Empleado no válido en la corrección.';
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_emp_cod <> v_alc THEN
+    RAISE EXCEPTION 'No tienes permiso para corregir marcajes de la empresa %.', v_emp_cod;
+  END IF;
+  IF v_accion NOT IN ('ALTA', 'MODIFICAR', 'ANULAR') THEN
+    RAISE EXCEPTION 'Acción de corrección no válida: %.', v_accion;
+  END IF;
+  IF length(v_motivo) < 10 THEN
+    RAISE EXCEPTION 'El motivo debe tener al menos 10 caracteres.';
+  END IF;
+  IF v_uuid = '' THEN
+    v_uuid := gen_random_uuid()::text;
+  END IF;
+
+  INSERT INTO public.correcciones (
+    evento_uuid, equipo_id, seq, firma, hash_ver, ref_uuid, momento_utc,
+    timestamp_sellado, timestamp_utc, accion, registro_id, correccion_ref,
+    num_empleado, nombre_apellidos, fecha, hora, tipo_registro, motivo,
+    documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+  )
+  VALUES (
+    v_uuid,
+    NULLIF(btrim(COALESCE(p_correccion->>'equipo_id', '')), ''),
+    NULLIF((p_correccion->>'seq')::INTEGER, 0),
+    NULLIF(btrim(COALESCE(p_correccion->>'firma', '')), ''),
+    COALESCE((p_correccion->>'hash_ver')::INTEGER, 3),
+    NULLIF(btrim(COALESCE(p_correccion->>'ref_uuid', '')), ''),
+    NULLIF(btrim(COALESCE(p_correccion->>'momento_utc', '')), ''),
+    COALESCE(NULLIF(btrim(p_correccion->>'timestamp_sellado'), ''), v_recibido),
+    COALESCE(NULLIF(btrim(p_correccion->>'timestamp_utc'), ''), v_recibido),
+    v_accion,
+    (p_correccion->>'registro_id')::BIGINT,
+    (p_correccion->>'correccion_ref')::BIGINT,
+    v_num,
+    COALESCE(p_correccion->>'nombre_apellidos', ''),
+    COALESCE(p_correccion->>'fecha', ''),
+    COALESCE(p_correccion->>'hora', ''),
+    COALESCE(p_correccion->>'tipo_registro', ''),
+    v_motivo,
+    COALESCE(p_correccion->>'documento', ''),
+    COALESCE((p_correccion->>'conforme_trabajador')::INTEGER, 0),
+    COALESCE(NULLIF(btrim(p_correccion->>'autor'), ''), 'Admin Web'),
+    COALESCE(p_correccion->>'hash_evento', ''),
+    COALESCE(p_correccion->>'hash_anterior', ''),
+    v_recibido
+  )
+  ON CONFLICT (evento_uuid) DO NOTHING
+  RETURNING id INTO v_id;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp_cod,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'CORRECCION_' || v_accion,
+    v_num || ' ' || COALESCE(p_correccion->>'fecha', '') || ' ' || COALESCE(p_correccion->>'hora', '') || ' (' || v_motivo || ')'
+  );
+
+  RETURN jsonb_build_object('ok', true, 'id', v_id, 'evento_uuid', v_uuid, 'recibido_utc', v_recibido);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_dispositivo(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_equipo_id TEXT,
+  p_empresa TEXT,
+  p_clave_publica TEXT,
+  p_tipo TEXT DEFAULT 'MOVIL',
+  p_nombre TEXT DEFAULT 'Terminal Web/Móvil'
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_eq TEXT := btrim(COALESCE(p_equipo_id, ''));
+  v_emp TEXT := upper(btrim(COALESCE(p_empresa, '')));
+  v_pub TEXT := lower(btrim(COALESCE(p_clave_publica, '')));
+  v_tipo TEXT := upper(btrim(COALESCE(p_tipo, 'MOVIL')));
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_eq = '' OR length(v_pub) <> 64 THEN
+    RAISE EXCEPTION 'Identidad de dispositivo o clave pública Ed25519 no válida.';
+  END IF;
+  IF v_rol <> '__SUPER__' THEN
+    v_emp := v_alc;
+  END IF;
+  IF v_emp = '' THEN
+    RAISE EXCEPTION 'Indica el código de empresa para el dispositivo.';
+  END IF;
+
+  INSERT INTO public._ace_dispositivos (equipo_id, empresa, clave_publica, tipo, nombre, revocado_en)
+  VALUES (v_eq, v_emp, v_pub, v_tipo, COALESCE(NULLIF(btrim(p_nombre), ''), 'Terminal Web/Móvil'), NULL)
+  ON CONFLICT (equipo_id) DO UPDATE SET
+    empresa = EXCLUDED.empresa,
+    clave_publica = EXCLUDED.clave_publica,
+    tipo = EXCLUDED.tipo,
+    nombre = EXCLUDED.nombre,
+    revocado_en = NULL;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'ENROLAR_DISPOSITIVO',
+    v_eq || ' (' || v_tipo || ' - ' || COALESCE(p_nombre, '') || ')'
+  );
+
+  RETURN jsonb_build_object('ok', true, 'equipo_id', v_eq);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_revocar_dispositivo(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_equipo_id TEXT,
+  p_revocar BOOLEAN DEFAULT true
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp_disp TEXT;
+  v_now TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  SELECT empresa INTO v_emp_disp FROM public._ace_dispositivos WHERE equipo_id = p_equipo_id;
+  IF v_emp_disp IS NULL THEN
+    RAISE EXCEPTION 'Dispositivo no encontrado.';
+  END IF;
+  IF v_rol <> '__SUPER__' AND upper(v_emp_disp) <> v_alc THEN
+    RAISE EXCEPTION 'No tienes permiso para gestionar dispositivos de la empresa %.', v_emp_disp;
+  END IF;
+
+  UPDATE public._ace_dispositivos
+  SET revocado_en = CASE WHEN p_revocar THEN v_now ELSE NULL END
+  WHERE equipo_id = p_equipo_id;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp_disp,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    CASE WHEN p_revocar THEN 'REVOCAR_DISPOSITIVO' ELSE 'REACTIVAR_DISPOSITIVO' END,
+    p_equipo_id
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_festivos(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_num_empleado TEXT,
+  p_fechas TEXT[],
+  p_descripcion TEXT DEFAULT ''
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_target TEXT := btrim(COALESCE(p_num_empleado, ''));
+  v_emp TEXT;
+  v_f TEXT;
+  v_count INTEGER := 0;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_target LIKE '__EMPRESA__:%' THEN
+    v_emp := upper(split_part(v_target, ':', 2));
+  ELSE
+    v_emp := upper(split_part(v_target, '.', 1));
+  END IF;
+
+  IF v_emp = '' THEN
+    RAISE EXCEPTION 'Destino de festivo no válido.';
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_emp <> v_alc THEN
+    RAISE EXCEPTION 'No puedes editar festivos de otra empresa.';
+  END IF;
+
+  FOREACH v_f IN ARRAY COALESCE(p_fechas, ARRAY[]::TEXT[])
+  LOOP
+    v_f := btrim(v_f);
+    IF v_f ~ '^\d{2}/\d{2}/\d{4}$' THEN
+      INSERT INTO public._ace_festivos (num_empleado, fecha, empresa, descripcion, actualizado)
+      VALUES (v_target, v_f, v_emp, btrim(COALESCE(p_descripcion, '')), now())
+      ON CONFLICT (num_empleado, fecha) DO UPDATE SET
+        descripcion = EXCLUDED.descripcion,
+        actualizado = now();
+      v_count := v_count + 1;
+    END IF;
+  END LOOP;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'ALTA_FESTIVOS',
+    v_target || ': ' || v_count || ' fecha(s) (' || COALESCE(p_descripcion, '') || ')'
+  );
+
+  RETURN jsonb_build_object('ok', true, 'guardados', v_count);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_eliminar_festivo(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_num_empleado TEXT,
+  p_fecha TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  SELECT empresa INTO v_emp FROM public._ace_festivos WHERE num_empleado = p_num_empleado AND fecha = p_fecha;
+  IF v_emp IS NULL THEN
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+  IF v_rol <> '__SUPER__' AND upper(v_emp) <> v_alc THEN
+    RAISE EXCEPTION 'No tienes permiso para borrar festivos de otra empresa.';
+  END IF;
+
+  DELETE FROM public._ace_festivos WHERE num_empleado = p_num_empleado AND fecha = p_fecha;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'BAJA_FESTIVO',
+    p_num_empleado || ' · ' || p_fecha
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_reglas(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_empresa TEXT,
+  p_auto_activo BOOLEAN,
+  p_tolerancia_min INTEGER,
+  p_dias INTEGER[],
+  p_pausa_computa BOOLEAN,
+  p_margen_fh_min INTEGER,
+  p_zona_horaria TEXT DEFAULT 'Europe/Madrid'
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT := upper(btrim(COALESCE(p_empresa, '__GLOBAL__')));
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    v_emp := v_alc;
+  END IF;
+
+  INSERT INTO public._ace_reglas_empresa (
+    empresa, auto_marcaje_activo, auto_marcaje_tolerancia_min, auto_marcaje_dias,
+    pausa_computa, fuera_horario_margen_min, zona_horaria, actualizado
+  )
+  VALUES (
+    v_emp,
+    COALESCE(p_auto_activo, true),
+    LEAST(GREATEST(COALESCE(p_tolerancia_min, 15), 1), 240),
+    COALESCE(p_dias, ARRAY[0,1,2,3,4]),
+    COALESCE(p_pausa_computa, false),
+    LEAST(GREATEST(COALESCE(p_margen_fh_min, 15), 0), 240),
+    COALESCE(NULLIF(btrim(p_zona_horaria), ''), 'Europe/Madrid'),
+    now()
+  )
+  ON CONFLICT (empresa) DO UPDATE SET
+    auto_marcaje_activo = EXCLUDED.auto_marcaje_activo,
+    auto_marcaje_tolerancia_min = EXCLUDED.auto_marcaje_tolerancia_min,
+    auto_marcaje_dias = EXCLUDED.auto_marcaje_dias,
+    pausa_computa = EXCLUDED.pausa_computa,
+    fuera_horario_margen_min = EXCLUDED.fuera_horario_margen_min,
+    zona_horaria = EXCLUDED.zona_horaria,
+    actualizado = now();
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'CONFIG_REGLAS',
+    'Auto=' || COALESCE(p_auto_activo, true) || ', Tol=' || COALESCE(p_tolerancia_min, 15) || 'm, PausaComputa=' || COALESCE(p_pausa_computa, false)
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- 7. Motor de Marcaje Automático en la Nube (equivalente a procesar_marcajes_automaticos de ACE PC)
+CREATE OR REPLACE FUNCTION public._ace_ejecutar_auto_marcaje_interno(
+  p_empresa_filtro TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_emp RECORD;
+  v_auto_activo BOOLEAN;
+  v_regla_tol INTEGER;
+  v_regla_dias INTEGER[];
+  v_tz TEXT;
+  v_ahora_local TIMESTAMP;
+  v_hoy DATE;
+  v_dia DATE;
+  v_dow_py INTEGER;
+  v_fecha_es TEXT;
+  v_es_festivo BOOLEAN;
+  v_tol INTERVAL;
+  v_franja TEXT;
+  v_m TEXT[];
+  v_ent_t TIME;
+  v_sal_t TIME;
+  v_ent_dt TIMESTAMP;
+  v_sal_dt TIMESTAMP;
+  v_estado TEXT;
+  v_ultimo_dt TIMESTAMP;
+  v_ultimo_tipo TEXT;
+  v_ya BOOLEAN;
+  v_tiene_entrada BOOLEAN;
+  v_generados JSONB := '[]'::jsonb;
+  v_motivo TEXT;
+  v_uuid TEXT;
+  v_mom_utc TIMESTAMPTZ;
+  v_recibido TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
+  v_hash TEXT;
+  v_solo_salida BOOLEAN;
+  v_cod_emp TEXT;
+BEGIN
+  FOR v_emp IN
+    SELECT e.*, COALESCE(c.activa, true) AS emp_activa, COALESCE(c.eliminada, false) AS emp_elim,
+           COALESCE(c.marcaje_auto, true) AS emp_auto, c.tolerancia_min AS emp_tol
+    FROM public.empleados e
+    LEFT JOIN public.empresas c ON c.codigo = COALESCE(NULLIF(e.empresa, ''), split_part(e.num_empleado, '.', 1))
+    WHERE e.activo = true
+      AND COALESCE(e.marcaje_auto, true) = true
+      AND COALESCE(c.eliminada, false) = false
+      AND COALESCE(c.marcaje_auto, true) = true
+      AND (p_empresa_filtro IS NULL OR COALESCE(NULLIF(e.empresa, ''), split_part(e.num_empleado, '.', 1)) = p_empresa_filtro)
+  LOOP
+    v_cod_emp := COALESCE(NULLIF(v_emp.empresa, ''), split_part(v_emp.num_empleado, '.', 1));
+
+    -- Cargar regla de empresa o fallback global con valores seguros por defecto
+    SELECT r.auto_marcaje_activo, r.auto_marcaje_tolerancia_min, r.auto_marcaje_dias, r.zona_horaria
+    INTO v_auto_activo, v_regla_tol, v_regla_dias, v_tz
+    FROM public._ace_reglas_empresa r
+    WHERE r.empresa IN (v_cod_emp, '__GLOBAL__')
+    ORDER BY CASE WHEN r.empresa = '__GLOBAL__' THEN 1 ELSE 0 END
+    LIMIT 1;
+
+    IF NOT FOUND THEN
+      v_auto_activo := true;
+      v_regla_tol := 15;
+      v_regla_dias := ARRAY[0,1,2,3,4];
+      v_tz := 'Europe/Madrid';
+    END IF;
+
+    IF COALESCE(v_auto_activo, true) = false THEN
+      CONTINUE;
+    END IF;
+
+    v_tz := COALESCE(NULLIF(v_tz, ''), 'Europe/Madrid');
+    v_regla_dias := COALESCE(v_regla_dias, ARRAY[0,1,2,3,4]);
+    v_ahora_local := (now() AT TIME ZONE v_tz);
+    v_hoy := v_ahora_local::DATE;
+    v_tol := make_interval(mins => LEAST(GREATEST(COALESCE(v_emp.emp_tol, v_regla_tol, 15), 1), 240));
+    v_solo_salida := NOT COALESCE(v_emp.emp_activa, true);
+
+    -- Revisar franjas de ayer y de hoy
+    FOR v_dia IN SELECT d::DATE FROM generate_series(v_hoy - 1, v_hoy, interval '1 day') AS d
+    LOOP
+      -- Python weekday(): 0=Lunes .. 6=Domingo
+      v_dow_py := ((EXTRACT(ISODOW FROM v_dia)::INTEGER) - 1);
+      IF NOT (v_dow_py = ANY(v_regla_dias)) THEN
+        CONTINUE;
+      END IF;
+
+      v_fecha_es := to_char(v_dia, 'DD/MM/YYYY');
+      SELECT EXISTS(
+        SELECT 1 FROM public._ace_festivos f
+        WHERE f.fecha = v_fecha_es
+          AND f.num_empleado IN (v_emp.num_empleado, '__EMPRESA__:' || v_cod_emp)
+      ) INTO v_es_festivo;
+
+      FOREACH v_franja IN ARRAY ARRAY[COALESCE(v_emp.horario_manana, ''), COALESCE(v_emp.horario_tarde, '')]
+      LOOP
+        v_m := regexp_match(btrim(v_franja), '^(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})$');
+        IF v_m IS NULL THEN
+          CONTINUE;
+        END IF;
+
+        v_ent_t := v_m[1]::TIME;
+        v_sal_t := v_m[2]::TIME;
+        IF v_ent_t = v_sal_t THEN
+          CONTINUE;
+        END IF;
+
+        v_ent_dt := v_dia::TIMESTAMP + v_ent_t;
+        v_sal_dt := v_dia::TIMESTAMP + v_sal_t;
+        IF v_sal_dt <= v_ent_dt THEN
+          v_sal_dt := v_sal_dt + interval '1 day';
+        END IF;
+
+        -- Calcular último estado efectivo del empleado
+        v_ultimo_tipo := NULL;
+        v_ultimo_dt := NULL;
+        WITH anulados AS (
+          SELECT ref_uuid, registro_id, correccion_ref
+          FROM public.correcciones
+          WHERE num_empleado = v_emp.num_empleado AND accion IN ('ANULAR', 'MODIFICAR')
+        ),
+        efectivos AS (
+          SELECT r.tipo_registro,
+                 CASE
+                   WHEN NULLIF(r.timestamp_utc, '') IS NOT NULL THEN r.timestamp_utc::TIMESTAMPTZ
+                   WHEN r.fecha ~ '^\d{2}/\d{2}/\d{4}$' AND r.hora ~ '^\d{2}:\d{2}(:\d{2})?$'
+                     THEN (to_date(r.fecha, 'DD/MM/YYYY') + r.hora::TIME) AT TIME ZONE v_tz
+                   ELSE NULL
+                 END AS mom_utc
+          FROM public.registros r
+          WHERE r.num_empleado = v_emp.num_empleado
+            AND NOT EXISTS (
+              SELECT 1 FROM anulados a
+              WHERE (a.ref_uuid IS NOT NULL AND a.ref_uuid <> '' AND a.ref_uuid = r.evento_uuid)
+                 OR (COALESCE(a.ref_uuid, '') = '' AND a.registro_id = r.id)
+            )
+          UNION ALL
+          SELECT c.tipo_registro,
+                 CASE
+                   WHEN NULLIF(c.momento_utc, '') IS NOT NULL THEN c.momento_utc::TIMESTAMPTZ
+                   WHEN c.fecha ~ '^\d{2}/\d{2}/\d{4}$' AND c.hora ~ '^\d{2}:\d{2}(:\d{2})?$'
+                     THEN (to_date(c.fecha, 'DD/MM/YYYY') + c.hora::TIME) AT TIME ZONE v_tz
+                   ELSE NULL
+                 END AS mom_utc
+          FROM public.correcciones c
+          WHERE c.num_empleado = v_emp.num_empleado
+            AND c.accion IN ('ALTA', 'MODIFICAR')
+            AND NOT EXISTS (
+              SELECT 1 FROM public.correcciones a2
+              WHERE a2.num_empleado = v_emp.num_empleado AND a2.accion = 'ANULAR'
+                AND ((a2.ref_uuid IS NOT NULL AND a2.ref_uuid <> '' AND a2.ref_uuid = c.evento_uuid)
+                  OR (COALESCE(a2.ref_uuid, '') = '' AND a2.correccion_ref = c.id))
+            )
+        )
+        SELECT tipo_registro, (mom_utc AT TIME ZONE v_tz)
+        INTO v_ultimo_tipo, v_ultimo_dt
+        FROM efectivos
+        WHERE mom_utc IS NOT NULL
+        ORDER BY mom_utc DESC
+        LIMIT 1;
+
+        v_estado := CASE
+          WHEN v_ultimo_tipo IN ('ENTRADA', 'FIN PAUSA') THEN 'DENTRO'
+          WHEN v_ultimo_tipo = 'INICIO PAUSA' THEN 'PAUSA'
+          ELSE 'FUERA'
+        END;
+
+        -- 1) SALIDA automática si quedó abierta dentro de esta franja
+        IF v_ahora_local >= (v_sal_dt + v_tol)
+           AND v_estado IN ('DENTRO', 'PAUSA')
+           AND v_ultimo_dt IS NOT NULL
+           AND v_ultimo_dt BETWEEN (v_ent_dt - interval '120 minutes') AND v_sal_dt THEN
+
+          SELECT EXISTS(
+            SELECT 1 FROM public.correcciones
+            WHERE num_empleado = v_emp.num_empleado
+              AND autor = 'SISTEMA (marcaje automático)'
+              AND accion = 'ALTA'
+              AND tipo_registro = 'SALIDA'
+              AND fecha = to_char(v_sal_dt, 'DD/MM/YYYY')
+              AND hora = to_char(v_sal_dt, 'HH24:MI:SS')
+          ) INTO v_ya;
+
+          IF NOT v_ya THEN
+            v_uuid := gen_random_uuid()::text;
+            v_mom_utc := v_sal_dt AT TIME ZONE v_tz;
+            v_motivo := 'Marcaje automático en la nube: no se registró SALIDA en los ' || EXTRACT(EPOCH FROM v_tol)::INTEGER / 60 || ' min siguientes a la hora programada (' || to_char(v_sal_dt, 'HH24:MI') || '). Pendiente de revisión.';
+            v_hash := encode(digest('auto|' || v_uuid || '|' || v_emp.num_empleado || '|SALIDA|' || to_char(v_sal_dt, 'DD/MM/YYYY HH24:MI:SS'), 'sha256'), 'hex');
+
+            INSERT INTO public.correcciones (
+              evento_uuid, hash_ver, momento_utc, timestamp_sellado, timestamp_utc,
+              accion, num_empleado, nombre_apellidos, fecha, hora, tipo_registro,
+              motivo, documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+            ) VALUES (
+              v_uuid, 2,
+              to_char(v_mom_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'),
+              v_recibido, v_recibido, 'ALTA', v_emp.num_empleado, v_emp.nombre,
+              to_char(v_sal_dt, 'DD/MM/YYYY'), to_char(v_sal_dt, 'HH24:MI:SS'),
+              'SALIDA', v_motivo, 'AUTO_NUBE', 0, 'SISTEMA (marcaje automático)',
+              v_hash, 'AUTO_NUBE', v_recibido
+            );
+
+            v_generados := v_generados || jsonb_build_object(
+              'num_empleado', v_emp.num_empleado,
+              'nombre', v_emp.nombre,
+              'tipo', 'SALIDA',
+              'fecha', to_char(v_sal_dt, 'DD/MM/YYYY'),
+              'hora', to_char(v_sal_dt, 'HH24:MI:SS')
+            );
+          END IF;
+        END IF;
+
+        -- 2) ENTRADA automática si no fichó, no es festivo, dentro de la ventana de retraso máximo (4 h)
+        IF NOT v_solo_salida
+           AND NOT v_es_festivo
+           AND v_estado = 'FUERA'
+           AND v_ahora_local >= (v_ent_dt + v_tol)
+           AND v_ahora_local <= (v_ent_dt + v_tol + interval '240 minutes')
+           AND v_ahora_local < v_sal_dt
+           AND (v_ultimo_dt IS NULL OR v_ultimo_dt <= v_ent_dt) THEN
+
+          SELECT EXISTS(
+            SELECT 1 FROM public.registros r
+            WHERE r.num_empleado = v_emp.num_empleado AND r.tipo_registro = 'ENTRADA'
+              AND (
+                CASE
+                  WHEN NULLIF(r.timestamp_utc, '') IS NOT NULL THEN r.timestamp_utc::TIMESTAMPTZ
+                  WHEN r.fecha ~ '^\d{2}/\d{2}/\d{4}$' AND r.hora ~ '^\d{2}:\d{2}(:\d{2})?$'
+                    THEN (to_date(r.fecha, 'DD/MM/YYYY') + r.hora::TIME) AT TIME ZONE v_tz
+                  ELSE NULL
+                END
+              ) AT TIME ZONE v_tz >= (v_ent_dt - interval '120 minutes')
+            UNION ALL
+            SELECT 1 FROM public.correcciones c
+            WHERE c.num_empleado = v_emp.num_empleado AND c.accion IN ('ALTA', 'MODIFICAR') AND c.tipo_registro = 'ENTRADA'
+              AND (
+                CASE
+                  WHEN NULLIF(c.momento_utc, '') IS NOT NULL THEN c.momento_utc::TIMESTAMPTZ
+                  WHEN c.fecha ~ '^\d{2}/\d{2}/\d{4}$' AND c.hora ~ '^\d{2}:\d{2}(:\d{2})?$'
+                    THEN (to_date(c.fecha, 'DD/MM/YYYY') + c.hora::TIME) AT TIME ZONE v_tz
+                  ELSE NULL
+                END
+              ) AT TIME ZONE v_tz >= (v_ent_dt - interval '120 minutes')
+          ) INTO v_tiene_entrada;
+
+          SELECT EXISTS(
+            SELECT 1 FROM public.correcciones
+            WHERE num_empleado = v_emp.num_empleado
+              AND autor = 'SISTEMA (marcaje automático)'
+              AND accion = 'ALTA'
+              AND tipo_registro = 'ENTRADA'
+              AND fecha = to_char(v_ent_dt, 'DD/MM/YYYY')
+              AND hora = to_char(v_ent_dt, 'HH24:MI:SS')
+          ) INTO v_ya;
+
+          IF NOT v_tiene_entrada AND NOT v_ya THEN
+            v_uuid := gen_random_uuid()::text;
+            v_mom_utc := v_ent_dt AT TIME ZONE v_tz;
+            v_motivo := 'Marcaje automático en la nube: no se registró ENTRADA en los ' || EXTRACT(EPOCH FROM v_tol)::INTEGER / 60 || ' min siguientes a la hora programada (' || to_char(v_ent_dt, 'HH24:MI') || '). Pendiente de revisión.';
+            v_hash := encode(digest('auto|' || v_uuid || '|' || v_emp.num_empleado || '|ENTRADA|' || to_char(v_ent_dt, 'DD/MM/YYYY HH24:MI:SS'), 'sha256'), 'hex');
+
+            INSERT INTO public.correcciones (
+              evento_uuid, hash_ver, momento_utc, timestamp_sellado, timestamp_utc,
+              accion, num_empleado, nombre_apellidos, fecha, hora, tipo_registro,
+              motivo, documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+            ) VALUES (
+              v_uuid, 2,
+              to_char(v_mom_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'),
+              v_recibido, v_recibido, 'ALTA', v_emp.num_empleado, v_emp.nombre,
+              to_char(v_ent_dt, 'DD/MM/YYYY'), to_char(v_ent_dt, 'HH24:MI:SS'),
+              'ENTRADA', v_motivo, 'AUTO_NUBE', 0, 'SISTEMA (marcaje automático)',
+              v_hash, 'AUTO_NUBE', v_recibido
+            );
+
+            v_generados := v_generados || jsonb_build_object(
+              'num_empleado', v_emp.num_empleado,
+              'nombre', v_emp.nombre,
+              'tipo', 'ENTRADA',
+              'fecha', to_char(v_ent_dt, 'DD/MM/YYYY'),
+              'hora', to_char(v_ent_dt, 'HH24:MI:SS')
+            );
+          END IF;
+        END IF;
+
+      END LOOP;
+    END LOOP;
+  END LOOP;
+
+  RETURN jsonb_build_object('ok', true, 'generados', v_generados, 'total', jsonb_array_length(v_generados));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_procesar_marcajes_automaticos_nube(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT DEFAULT '',
+  p_empresa_filtro TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT := NULLIF(upper(btrim(COALESCE(p_empresa_filtro, ''))), '');
+  v_res JSONB;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    v_emp := v_alc;
+  END IF;
+
+  v_res := public._ace_ejecutar_auto_marcaje_interno(v_emp);
+
+  IF COALESCE((v_res->>'total')::INTEGER, 0) > 0 THEN
+    PERFORM public._ace_registrar_auditoria_sql(
+      COALESCE(v_emp, '__GLOBAL__'),
+      CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+      'MARCAJE_AUTO_NUBE',
+      'Generados ' || (v_res->>'total') || ' marcaje(s) automático(s)'
+    );
+  END IF;
+
+  RETURN v_res;
+END;
+$$;
+
+-- Permisos de ejecución para el cliente anon de la PWA
+REVOKE ALL ON FUNCTION public._ace_validar_empresa_nube(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_resolver_admin(TEXT, TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_registrar_auditoria_sql(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_ejecutar_auto_marcaje_interno(TEXT) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION public.ace_admin_estado_acceso(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_bootstrap_empresa(TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_verificar(TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_credencial_empresa(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_listar_reglas_y_festivos(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_obtener_panel(TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_listar_eventos(TEXT, TEXT, TEXT, TEXT, BIGINT, INTEGER, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_empresa(TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN, BOOLEAN, INTEGER, TEXT, BOOLEAN) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_empleado(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, DOUBLE PRECISION, TEXT, BOOLEAN, BOOLEAN) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_correccion(TEXT, TEXT, TEXT, JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_dispositivo(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_revocar_dispositivo(TEXT, TEXT, TEXT, TEXT, BOOLEAN) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_festivos(TEXT, TEXT, TEXT, TEXT, TEXT[], TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_eliminar_festivo(TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_reglas(TEXT, TEXT, TEXT, TEXT, BOOLEAN, INTEGER, INTEGER[], BOOLEAN, INTEGER, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_procesar_marcajes_automaticos_nube(TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+
+-- 9. (OPCIONAL) Marcaje automático 24/7 en la nube cada 5 minutos mediante pg_cron:
+-- Descomenta las líneas siguientes tras activar la extensión pg_cron en Supabase:
+-- CREATE EXTENSION IF NOT EXISTS pg_cron;
+-- SELECT cron.unschedule('ace_auto_marcaje_nube') WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'ace_auto_marcaje_nube');
+-- SELECT cron.schedule('ace_auto_marcaje_nube', '*/5 * * * *', $$SELECT public._ace_ejecutar_auto_marcaje_interno(NULL);$$);

@@ -1,11 +1,13 @@
 import React, {useEffect, useMemo, useState} from 'react';
-import {Download, Eye, EyeOff, Lock, RefreshCw} from 'lucide-react';
+import {Download, Eye, EyeOff, FileEdit, Lock, Printer, RefreshCw} from 'lucide-react';
 import {
   cargarEventosEfectivos,
   claveEmpleado,
   construirFilas,
   dateKeyFromDate,
+  exportarEventosCsv,
   exportarFilasCsv,
+  exportarMensualCsv,
   fmtHm,
   resumenMensual,
   separarClaveEmpleado,
@@ -29,6 +31,14 @@ interface HistoryViewProps {
   esClaveJefe: boolean;
   empleadoFijo: string;
   empleadoAutorizado: string | null;
+  puedeVerTodoAdmin?: boolean;
+  empresaScopeAdmin?: string | null;
+  puedeCorregir?: boolean;
+  onSolicitarCorreccion?: (info: {
+    numEmpleado: string;
+    refUuid?: string;
+    registroId?: number | null;
+  }) => void;
   onAutorizarEmpleado: (empKey: string | null) => void;
   onSincronizar: () => Promise<void>;
   sincronizando: boolean;
@@ -46,6 +56,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   esClaveJefe,
   empleadoFijo,
   empleadoAutorizado,
+  puedeVerTodoAdmin = false,
+  empresaScopeAdmin = null,
+  puedeCorregir = false,
+  onSolicitarCorreccion,
   onAutorizarEmpleado,
   onSincronizar,
   sincronizando,
@@ -60,7 +74,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     [empleadoFijo],
   );
 
-  // Employee login form state when not in __JEFE__ mode and not yet authenticated
   const [empCod, setEmpCod] = useState(
     cloudCfg.empresaActiva || (cloudCfg.claveId && !esClaveJefe ? cloudCfg.claveId : '001'),
   );
@@ -88,8 +101,25 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       ? empleadoAutorizado
       : null;
 
-  const puedeVerDatos = esModoJefe || Boolean(empleadoAutorizadoValido);
-  const numFiltroEfectivo = esModoJefe
+  const esModoConsulta = esModoJefe || puedeVerTodoAdmin;
+  const puedeVerDatos = esModoConsulta || Boolean(empleadoAutorizadoValido);
+
+  const scopeEmpresa = useMemo(() => {
+    if (puedeVerTodoAdmin) return empresaScopeAdmin || null;
+    return null;
+  }, [puedeVerTodoAdmin, empresaScopeAdmin]);
+
+  const registrosScope = useMemo(() => {
+    if (!scopeEmpresa) return registros;
+    return registros.filter((r) => separarClaveEmpleado(r.num_empleado)[0] === scopeEmpresa);
+  }, [registros, scopeEmpresa]);
+
+  const correccionesScope = useMemo(() => {
+    if (!scopeEmpresa) return correcciones;
+    return correcciones.filter((c) => separarClaveEmpleado(c.num_empleado)[0] === scopeEmpresa);
+  }, [correcciones, scopeEmpresa]);
+
+  const numFiltroEfectivo = esModoConsulta
     ? filtroEmpJefe === 'TODOS'
       ? undefined
       : filtroEmpJefe
@@ -123,8 +153,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const filas = useMemo(() => {
     if (!puedeVerDatos) return [];
     return construirFilas({
-      registros,
-      correcciones,
+      registros: registrosScope,
+      correcciones: correccionesScope,
       empleados,
       desde: desde || undefined,
       hasta: hasta || undefined,
@@ -133,8 +163,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     });
   }, [
     puedeVerDatos,
-    registros,
-    correcciones,
+    registrosScope,
+    correccionesScope,
     empleados,
     desde,
     hasta,
@@ -146,7 +176,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
   const eventosFiltrados = useMemo(() => {
     if (!puedeVerDatos) return [];
-    const {eventos} = cargarEventosEfectivos(registros, correcciones, numFiltroEfectivo);
+    const {eventos} = cargarEventosEfectivos(registrosScope, correccionesScope, numFiltroEfectivo);
     return eventos
       .filter((e) => {
         const dk = dateKeyFromDate(e.dt);
@@ -155,7 +185,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         return true;
       })
       .reverse();
-  }, [puedeVerDatos, registros, correcciones, numFiltroEfectivo, desde, hasta]);
+  }, [puedeVerDatos, registrosScope, correccionesScope, numFiltroEfectivo, desde, hasta]);
 
   const totalHorasPeriodo = useMemo(
     () => filas.reduce((acc, f) => acc + f.trabajo_s, 0),
@@ -174,8 +204,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     if (!tieneClaveAlmacenada(emp.clave)) {
       setErrorAuth(
         esClaveJefe
-          ? 'La sesión está conectada con __JEFE__ (solo lectura), que no descarga contraseñas de empleados. Para acceso de trabajador, configura el cloud_secreto.json de su empresa (por ejemplo 002) en Nube y APK.'
-          : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su contraseña en ACE Windows y sincroniza.',
+          ? 'La sesión está conectada con __JEFE__ (solo lectura), que no descarga contraseñas de empleados. Para acceso de trabajador, configura el cloud_secreto.json de su empresa en Nube y APK.'
+          : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su contraseña en Gestión o ACE PC y sincroniza.',
       );
       return;
     }
@@ -189,15 +219,29 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   };
 
   const handleExportarCsv = () => {
-    const csv = exportarFilasCsv(filas);
+    let csv = '';
+    let prefix = 'Marcajes_ACE';
+    if (vista === 'mensual') {
+      csv = exportarMensualCsv(resumenMes);
+      prefix = 'Resumen_Mensual_ACE';
+    } else if (vista === 'eventos') {
+      csv = exportarEventosCsv(eventosFiltrados);
+      prefix = 'Eventos_Sellados_ACE';
+    } else {
+      csv = exportarFilasCsv(filas);
+    }
     const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     const stamp = new Date().toISOString().slice(0, 10);
     a.href = url;
-    a.download = `Marcajes_ACE_${stamp}.csv`;
+    a.download = `${prefix}_${stamp}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleImprimirPdf = () => {
+    window.print();
   };
 
   if (!puedeVerDatos) {
@@ -299,19 +343,56 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     );
   }
 
-  const empleadosOrdenados = Object.values(empleados).sort((a, b) =>
-    a.num_empleado.localeCompare(b.num_empleado),
-  );
+  const empleadosOrdenados = Object.values(empleados)
+    .filter((e) => !scopeEmpresa || separarClaveEmpleado(e.num_empleado)[0] === scopeEmpresa)
+    .sort((a, b) => a.num_empleado.localeCompare(b.num_empleado));
+
+  const puedeExportar =
+    (vista === 'jornadas' && filas.length > 0) ||
+    (vista === 'mensual' && resumenMes.length > 0) ||
+    (vista === 'eventos' && eventosFiltrados.length > 0);
+
+  const empresaImpresion =
+    (scopeEmpresa && empresas.find((e) => e.codigo === scopeEmpresa)) ||
+    empresas.find((e) => e.codigo === cloudCfg.empresaActiva) ||
+    null;
 
   return (
     <div className="space-y-5">
+      {/* Legal Print / PDF Header (visible only when printing) */}
+      <div className="print-only border-b-2 border-slate-800 pb-3 mb-4">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="text-lg font-bold text-slate-900">
+              Registro Legal de Jornada Laboral (Art. 34.9 ET)
+            </h1>
+            <p className="text-xs text-slate-700 mt-0.5">
+              {empresaImpresion
+                ? `${empresaImpresion.codigo} - ${empresaImpresion.nombre}`
+                : scopeEmpresa
+                  ? `Empresa ${scopeEmpresa}`
+                  : 'Informe Consolidado Multi-Empresa ACE'}
+            </p>
+          </div>
+          <div className="text-right text-xs text-slate-700 tabular-nums">
+            <p>Periodo: {desde || 'Inicio'} a {hasta || 'Hoy'}</p>
+            <p>Total: {fmtHm(totalHorasPeriodo)} · {filas.length} jornadas</p>
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-500 mt-2">
+          Emitido el {new Date().toLocaleString('es-ES')} · Eventos trazables e inmutables firmados con Ed25519 / SHA-256.
+        </p>
+      </div>
+
       {/* Header & Summary Strip */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-5">
+      <section className="no-print bg-white rounded-2xl border border-slate-200 p-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <h1 className="text-lg font-bold text-slate-900">
-              {esModoJefe
-                ? 'Consulta general de marcajes'
+              {esModoConsulta
+                ? scopeEmpresa
+                  ? `Consulta de marcajes · Empresa ${scopeEmpresa}`
+                  : 'Consulta general de marcajes'
                 : `Mis marcajes · ${empleados[empleadoAutorizadoValido!]?.nombre || empleadoAutorizadoValido}`}
             </h1>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
@@ -321,7 +402,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!esModoJefe && (
+            {!esModoConsulta && (
               <button
                 type="button"
                 onClick={() => onAutorizarEmpleado(null)}
@@ -341,8 +422,17 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={handleImprimirPdf}
+              disabled={!puedeExportar}
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Imprimir / PDF</span>
+            </button>
+            <button
+              type="button"
               onClick={handleExportarCsv}
-              disabled={filas.length === 0}
+              disabled={!puedeExportar}
               className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F3D6E] text-white text-xs font-semibold hover:bg-[#0B2E54] disabled:bg-slate-200 disabled:text-slate-400 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
@@ -378,7 +468,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             />
           </div>
 
-          {esModoJefe && (
+          {esModoConsulta && (
             <div className="md:col-span-3">
               <label htmlFor="filtro-emp-jefe" className="block text-xs font-semibold text-slate-600 mb-1">
                 Empleado
@@ -399,7 +489,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </div>
           )}
 
-          <div className={`${esModoJefe ? 'md:col-span-3' : 'md:col-span-6'} flex flex-wrap gap-1.5`}>
+          <div className={`${esModoConsulta ? 'md:col-span-3' : 'md:col-span-6'} flex flex-wrap gap-1.5`}>
             {(
               [
                 ['hoy', 'Hoy'],
@@ -446,7 +536,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       </section>
 
       {/* Content View */}
-      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden print:border-slate-300 print:rounded-none">
         {vista === 'jornadas' && (
           <>
             {filas.length === 0 ? (
@@ -459,7 +549,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                       <th className="py-3 px-4 whitespace-nowrap">Fecha</th>
-                      {esModoJefe && <th className="py-3 px-4 whitespace-nowrap">Empleado</th>}
+                      {esModoConsulta && <th className="py-3 px-4 whitespace-nowrap">Empleado</th>}
                       <th className="py-3 px-3 whitespace-nowrap">Entrada M</th>
                       <th className="py-3 px-3 whitespace-nowrap">Salida M</th>
                       <th className="py-3 px-3 whitespace-nowrap">Pausa</th>
@@ -476,7 +566,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                         <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
                           {f.fecha}
                         </td>
-                        {esModoJefe && (
+                        {esModoConsulta && (
                           <td className="py-3 px-4 text-xs text-slate-800 whitespace-nowrap">
                             <span className="font-mono text-slate-500">{f.num}</span> · {f.nombre}
                           </td>
@@ -514,42 +604,63 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               </div>
             ) : (
               <ul className="divide-y divide-slate-100">
-                {eventosFiltrados.map((ev) => (
-                  <li
-                    key={`${ev.id}-${ev.evento_uuid ?? ev.tsMs}`}
-                    className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900">
-                        <span
-                          className={
-                            ev.tipo === 'ENTRADA'
-                              ? 'text-emerald-700'
-                              : ev.tipo === 'SALIDA'
-                                ? 'text-rose-700'
-                                : 'text-amber-700'
-                          }
-                        >
-                          {ev.tipo}
+                {eventosFiltrados.map((ev) => {
+                  const numericId = Number(ev.id);
+                  return (
+                    <li
+                      key={`${ev.id}-${ev.evento_uuid ?? ev.tsMs}`}
+                      className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900">
+                          <span
+                            className={
+                              ev.tipo === 'ENTRADA'
+                                ? 'text-emerald-700'
+                                : ev.tipo === 'SALIDA'
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
+                            }
+                          >
+                            {ev.tipo}
+                          </span>
+                          <span className="text-slate-400 mx-1.5">·</span>
+                          <span>{ev.nombre}</span>
+                          <span className="text-slate-400 mx-1.5">·</span>
+                          <span className="font-mono text-xs text-slate-500">{ev.num}</span>
+                        </p>
+                        <p className="text-xs text-slate-500 mt-0.5 font-mono truncate">
+                          {ev.origen}
+                          {ev.seq ? ` · seq #${ev.seq}` : ''}
+                          {ev.hash_evento ? ` · ${ev.hash_evento.slice(0, 16)}…` : ''}
+                          {ev.subido === false ? ' · Pendiente de subir' : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono text-xs font-semibold text-slate-700 tabular-nums whitespace-nowrap">
+                          {dateKeyFromDate(ev.dt).split('-').reverse().join('/')} ·{' '}
+                          {ev.dt.toTimeString().slice(0, 8)}
                         </span>
-                        <span className="text-slate-400 mx-1.5">·</span>
-                        <span>{ev.nombre}</span>
-                        <span className="text-slate-400 mx-1.5">·</span>
-                        <span className="font-mono text-xs text-slate-500">{ev.num}</span>
-                      </p>
-                      <p className="text-xs text-slate-500 mt-0.5 font-mono truncate">
-                        {ev.origen}
-                        {ev.seq ? ` · seq #${ev.seq}` : ''}
-                        {ev.hash_evento ? ` · ${ev.hash_evento.slice(0, 16)}…` : ''}
-                        {ev.subido === false ? ' · Pendiente de subir' : ''}
-                      </p>
-                    </div>
-                    <div className="font-mono text-xs font-semibold text-slate-700 tabular-nums whitespace-nowrap shrink-0">
-                      {dateKeyFromDate(ev.dt).split('-').reverse().join('/')} ·{' '}
-                      {ev.dt.toTimeString().slice(0, 8)}
-                    </div>
-                  </li>
-                ))}
+                        {puedeCorregir && onSolicitarCorreccion && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSolicitarCorreccion({
+                                numEmpleado: ev.num,
+                                refUuid: ev.evento_uuid || undefined,
+                                registroId: Number.isFinite(numericId) ? numericId : null,
+                              })
+                            }
+                            className="no-print min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                          >
+                            <FileEdit className="w-3.5 h-3.5" />
+                            <span>Corregir</span>
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </>
@@ -603,3 +714,4 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     </div>
   );
 };
+

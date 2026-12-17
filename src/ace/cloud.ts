@@ -353,3 +353,444 @@ export function normalizarCorreccionRemota(c: Record<string, unknown>): Correcci
     recibido_utc: c.recibido_utc ? String(c.recibido_utc).trim() : undefined,
   };
 }
+
+export function normalizarEmpresaRemota(r: Record<string, unknown>): Empresa {
+  return {
+    codigo: String(r.codigo ?? ''),
+    nombre: String(r.nombre ?? `Empresa ${r.codigo ?? ''}`),
+    activa: r.activa !== false,
+    icono_png_b64: String(r.icono_png_b64 ?? ''),
+    actualizado: String(r.actualizado ?? ''),
+    eliminada: Boolean(r.eliminada),
+    marcaje_auto: r.marcaje_auto !== false,
+    tolerancia_min: typeof r.tolerancia_min === 'number' ? r.tolerancia_min : null,
+  };
+}
+
+export function normalizarEmpleadoRemoto(r: Record<string, unknown>): Empleado {
+  return {
+    num_empleado: String(r.num_empleado ?? '').trim(),
+    nombre: String(r.nombre ?? ''),
+    departamento: String(r.departamento ?? ''),
+    jornada: String(r.jornada ?? 'Normal'),
+    horario_manana: String(r.horario_manana ?? ''),
+    horario_tarde: String(r.horario_tarde ?? ''),
+    jornada_horas: typeof r.jornada_horas === 'number' ? r.jornada_horas : 8,
+    clave: String(r.clave ?? ''),
+    activo: r.activo !== false,
+    marcaje_auto: r.marcaje_auto !== false,
+    empresa: String(r.empresa ?? ''),
+    actualizado: String(r.actualizado ?? ''),
+  };
+}
+
+export function esErrorFaltaSqlV4(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('Could not find the function') ||
+    msg.includes('PGRST202') ||
+    msg.includes('42883') ||
+    msg.includes('404')
+  );
+}
+
+export async function listarReglasYFestivosNube(cfg: CloudConfig): Promise<{
+  festivos: import('./types').FestivoNube[];
+  reglas: import('./types').ReglaEmpresaNube[];
+}> {
+  const res =
+    (await llamarRpc<{
+      festivos?: import('./types').FestivoNube[];
+      reglas?: import('./types').ReglaEmpresaNube[];
+    } | null>(cfg, 'ace_listar_reglas_y_festivos', {})) || {};
+  return {
+    festivos: Array.isArray(res.festivos) ? res.festivos : [],
+    reglas: Array.isArray(res.reglas) ? res.reglas : [],
+  };
+}
+
+export async function adminEstadoAcceso(
+  cfg: CloudConfig,
+): Promise<import('./types').AdminEstadoAcceso> {
+  try {
+    const res = await llamarRpc<import('./types').AdminEstadoAcceso | null>(
+      cfg,
+      'ace_admin_estado_acceso',
+      {},
+      12_000,
+    );
+    return {
+      v4_disponible: Boolean(res?.v4_disponible),
+      super_configurado: Boolean(res?.super_configurado),
+      empresa_admin_configurado: Boolean(res?.empresa_admin_configurado),
+    };
+  } catch (err) {
+    if (esErrorFaltaSqlV4(err)) {
+      return {
+        v4_disponible: false,
+        super_configurado: false,
+        empresa_admin_configurado: false,
+      };
+    }
+    throw err;
+  }
+}
+
+export async function adminBootstrapEmpresa(
+  cfg: CloudConfig,
+  adminClaveNueva: string,
+): Promise<import('./types').AdminSession> {
+  const res = await llamarRpc<{ok: boolean; rol: import('./types').AdminRole; empresa: string}>(
+    cfg,
+    'ace_admin_bootstrap_empresa',
+    {p_admin_clave_nueva: adminClaveNueva},
+    15_000,
+  );
+  return {
+    rol: res.rol,
+    empresaAlcance: res.empresa,
+    adminClave: adminClaveNueva,
+    etiqueta: `Administrador ${res.empresa}`,
+    nubeClaveId: cfg.claveId.trim(),
+    nubeSecreto: cfg.secreto.trim(),
+  };
+}
+
+export async function adminVerificarAcceso(
+  cfg: CloudConfig,
+  adminClave: string,
+): Promise<import('./types').AdminSession> {
+  const res = await llamarRpc<{
+    ok: boolean;
+    rol: import('./types').AdminRole;
+    empresa: string | null;
+    etiqueta?: string;
+  }>(cfg, 'ace_admin_verificar', {p_admin_clave: adminClave}, 15_000);
+  return {
+    rol: res.rol,
+    empresaAlcance: res.empresa ?? null,
+    adminClave,
+    etiqueta: res.etiqueta || (res.rol === '__SUPER__' ? 'Superusuario Global' : `Admin ${res.empresa}`),
+    nubeClaveId: cfg.claveId.trim(),
+    nubeSecreto: cfg.secreto.trim(),
+  };
+}
+
+export interface PanelAdminNube {
+  rol: import('./types').AdminRole;
+  empresa_alcance: string | null;
+  empresas: Empresa[];
+  empleados: Record<string, Empleado>;
+  dispositivos: DispositivoNube[];
+  festivos: import('./types').FestivoNube[];
+  reglas: import('./types').ReglaEmpresaNube[];
+  admins_configurados: import('./types').AdminCredencialResumen[];
+  auditoria: import('./types').AuditoriaNube[];
+}
+
+export async function adminObtenerPanel(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  empresaFiltro?: string,
+): Promise<PanelAdminNube> {
+  const res = await llamarRpc<{
+    rol: import('./types').AdminRole;
+    empresa_alcance: string | null;
+    empresas?: Array<Record<string, unknown>>;
+    empleados?: Array<Record<string, unknown>>;
+    dispositivos?: DispositivoNube[];
+    festivos?: import('./types').FestivoNube[];
+    reglas?: import('./types').ReglaEmpresaNube[];
+    admins_configurados?: import('./types').AdminCredencialResumen[];
+    auditoria?: import('./types').AuditoriaNube[];
+  }>(
+    cfg,
+    'ace_admin_obtener_panel',
+    {
+      p_admin_clave: session.adminClave,
+      p_empresa_filtro: empresaFiltro || null,
+    },
+    25_000,
+  );
+
+  const empresas = (res.empresas ?? []).map(normalizarEmpresaRemota);
+  const empleados: Record<string, Empleado> = {};
+  for (const row of res.empleados ?? []) {
+    const emp = normalizarEmpleadoRemoto(row);
+    if (emp.num_empleado) empleados[emp.num_empleado] = emp;
+  }
+
+  return {
+    rol: res.rol,
+    empresa_alcance: res.empresa_alcance,
+    empresas,
+    empleados,
+    dispositivos: Array.isArray(res.dispositivos) ? res.dispositivos : [],
+    festivos: Array.isArray(res.festivos) ? res.festivos : [],
+    reglas: Array.isArray(res.reglas) ? res.reglas : [],
+    admins_configurados: Array.isArray(res.admins_configurados) ? res.admins_configurados : [],
+    auditoria: Array.isArray(res.auditoria) ? res.auditoria : [],
+  };
+}
+
+export async function adminListarEventos(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  tabla: 'registros' | 'correcciones',
+  empresaFiltro?: string,
+): Promise<Array<Record<string, unknown>>> {
+  const filas: Array<Record<string, unknown>> = [];
+  let cursor = 0;
+  const limite = 1000;
+  for (let page = 0; page < 25; page++) {
+    const lote =
+      (await llamarRpc<Array<Record<string, unknown>>>(
+        cfg,
+        'ace_admin_listar_eventos',
+        {
+          p_admin_clave: session.adminClave,
+          p_tabla: tabla,
+          p_desde_id: cursor,
+          p_limite: limite,
+          p_empresa_filtro: empresaFiltro || null,
+        },
+        25_000,
+      )) || [];
+    filas.push(...lote);
+    if (lote.length > 0) {
+      const maxId = Math.max(...lote.map((r) => Number(r.id ?? 0)));
+      if (maxId <= cursor) break;
+      cursor = maxId;
+    }
+    if (lote.length < limite) break;
+  }
+  return filas;
+}
+
+export async function adminGuardarEmpresa(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  empresa: Empresa,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_guardar_empresa',
+    {
+      p_admin_clave: session.adminClave,
+      p_codigo: empresa.codigo,
+      p_nombre: empresa.nombre,
+      p_activa: empresa.activa,
+      p_marcaje_auto: empresa.marcaje_auto !== false,
+      p_tolerancia_min: empresa.tolerancia_min ?? null,
+      p_icono_png_b64: empresa.icono_png_b64 ?? '',
+      p_eliminada: Boolean(empresa.eliminada),
+    },
+    20_000,
+  );
+}
+
+export async function adminGuardarCredencialEmpresa(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  empresaObjetivo: string,
+  nuevaClaveAdmin: string,
+  etiqueta = '',
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_guardar_credencial_empresa',
+    {
+      p_admin_clave: session.adminClave,
+      p_empresa_objetivo: empresaObjetivo,
+      p_nueva_clave_admin: nuevaClaveAdmin,
+      p_etiqueta: etiqueta,
+    },
+    15_000,
+  );
+}
+
+export async function adminGuardarEmpleado(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  emp: Empleado,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_guardar_empleado',
+    {
+      p_admin_clave: session.adminClave,
+      p_num_empleado: emp.num_empleado,
+      p_nombre: emp.nombre,
+      p_departamento: emp.departamento,
+      p_jornada: emp.jornada,
+      p_horario_manana: emp.horario_manana,
+      p_horario_tarde: emp.horario_tarde,
+      p_jornada_horas: emp.jornada_horas ?? 8,
+      p_clave: emp.clave,
+      p_activo: emp.activo,
+      p_marcaje_auto: emp.marcaje_auto !== false,
+    },
+    20_000,
+  );
+}
+
+export async function adminGuardarCorreccion(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  correccion: CorreccionV3,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_guardar_correccion',
+    {
+      p_admin_clave: session.adminClave,
+      p_correccion: correccion,
+    },
+    25_000,
+  );
+}
+
+export async function adminGuardarDispositivo(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  dispositivo: {
+    equipo_id: string;
+    empresa: string;
+    clave_publica: string;
+    tipo: string;
+    nombre: string;
+  },
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_guardar_dispositivo',
+    {
+      p_admin_clave: session.adminClave,
+      p_equipo_id: dispositivo.equipo_id,
+      p_empresa: dispositivo.empresa,
+      p_clave_publica: dispositivo.clave_publica,
+      p_tipo: dispositivo.tipo,
+      p_nombre: dispositivo.nombre,
+    },
+    15_000,
+  );
+}
+
+export async function adminRevocarDispositivo(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  equipoId: string,
+  revocar: boolean,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_revocar_dispositivo',
+    {
+      p_admin_clave: session.adminClave,
+      p_equipo_id: equipoId,
+      p_revocar: revocar,
+    },
+    15_000,
+  );
+}
+
+export async function adminGuardarFestivos(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  numEmpleadoDestino: string,
+  fechasEs: string[],
+  descripcion: string,
+): Promise<number> {
+  const res = await llamarRpc<{ok: boolean; guardados: number}>(
+    cfg,
+    'ace_admin_guardar_festivos',
+    {
+      p_admin_clave: session.adminClave,
+      p_num_empleado: numEmpleadoDestino,
+      p_fechas: fechasEs,
+      p_descripcion: descripcion,
+    },
+    20_000,
+  );
+  return Number(res?.guardados ?? 0);
+}
+
+export async function adminEliminarFestivo(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  numEmpleadoDestino: string,
+  fechaEs: string,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_eliminar_festivo',
+    {
+      p_admin_clave: session.adminClave,
+      p_num_empleado: numEmpleadoDestino,
+      p_fecha: fechaEs,
+    },
+    15_000,
+  );
+}
+
+export async function adminGuardarReglas(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  regla: import('./types').ReglaEmpresaNube,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_guardar_reglas',
+    {
+      p_admin_clave: session.adminClave,
+      p_empresa: regla.empresa,
+      p_auto_activo: regla.auto_marcaje_activo,
+      p_tolerancia_min: regla.auto_marcaje_tolerancia_min,
+      p_dias: regla.auto_marcaje_dias,
+      p_pausa_computa: regla.pausa_computa,
+      p_margen_fh_min: regla.fuera_horario_margen_min,
+      p_zona_horaria: regla.zona_horaria,
+    },
+    15_000,
+  );
+}
+
+export async function adminProcesarMarcajesAutomaticos(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  empresaFiltro?: string,
+): Promise<{
+  total: number;
+  generados: Array<{
+    num_empleado: string;
+    nombre: string;
+    tipo: string;
+    fecha: string;
+    hora: string;
+  }>;
+}> {
+  const res = await llamarRpc<{
+    ok: boolean;
+    total: number;
+    generados: Array<{
+      num_empleado: string;
+      nombre: string;
+      tipo: string;
+      fecha: string;
+      hora: string;
+    }>;
+  }>(
+    cfg,
+    'ace_procesar_marcajes_automaticos_nube',
+    {
+      p_admin_clave: session.adminClave,
+      p_empresa_filtro: empresaFiltro || null,
+    },
+    30_000,
+  );
+  return {
+    total: Number(res?.total ?? 0),
+    generados: Array.isArray(res?.generados) ? res.generados : [],
+  };
+}
+

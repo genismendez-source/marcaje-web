@@ -200,3 +200,71 @@ export interface ResumenMensual {
   extra_definido: boolean;
   incidencias: number;
 }
+
+export type AdminRole = '__SUPER__' | 'EMPRESA';
+
+export interface AdminSession {
+  rol: AdminRole;
+  empresaAlcance: string | null;
+  adminClave: string;
+  etiqueta: string;
+  nubeClaveId: string;
+  nubeSecreto: string;
+}
+
+export interface AdminEstadoAcceso {
+  v4_disponible: boolean;
+  super_configurado: boolean;
+  empresa_admin_configurado: boolean;
+}
+
+export interface FestivoNube {
+  num_empleado: string; // '001.001' o '__EMPRESA__:001'
+  fecha: string;        // 'DD/MM/AAAA'
+  empresa: string;
+  descripcion: string;
+  actualizado?: string;
+}
+
+export interface ReglaEmpresaNube {
+  empresa: string; // '__GLOBAL__' o '001', etc.
+  auto_marcaje_activo: boolean;
+  auto_marcaje_tolerancia_min: number;
+  auto_marcaje_dias: number[]; // 0=Lun .. 6=Dom
+  pausa_computa: boolean;
+  fuera_horario_margen_min: number;
+  zona_horaria: string;
+  actualizado?: string;
+}
+
+export interface AuditoriaNube {
+  id: number;
+  momento_utc: string;
+  empresa: string;
+  actor: string;
+  accion: string;
+  detalle: string;
+}
+
+export interface AdminCredencialResumen {
+  rol: string;
+  nombre_etiqueta: string;
+  actualizado?: string;
+}
+
+export interface IntegridadIncidencia {
+  gravedad: 'GRAVE' | 'AVISO';
+  codigo: string;
+  detalle: string;
+}
+
+export interface IntegridadInforme {
+  totalRegistrosV3: number;
+  totalCorreccionesV3: number;
+  totalLegado: number;
+  dispositivosVerificados: number;
+  graves: IntegridadIncidencia[];
+  avisos: IntegridadIncidencia[];
+  generadoUtc: string;
+}
+
