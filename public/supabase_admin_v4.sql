@@ -73,6 +73,27 @@ ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS marcaje_auto BOOLEAN NOT N
 ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS empresa TEXT NOT NULL DEFAULT '001';
 ALTER TABLE public.empleados ADD COLUMN IF NOT EXISTS actualizado TEXT NOT NULL DEFAULT '';
 
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS evento_uuid TEXT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS equipo_id TEXT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS seq INTEGER;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS firma TEXT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_ver INTEGER DEFAULT 2;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS ref_uuid TEXT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS momento_utc TEXT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS timestamp_sellado TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS timestamp_utc TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS registro_id BIGINT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS correccion_ref BIGINT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS documento TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS conforme_trabajador INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS autor TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_evento TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_anterior TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS recibido_utc TEXT;
+
+UPDATE public.correcciones SET evento_uuid = NULL WHERE btrim(COALESCE(evento_uuid, '')) = '';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_correcciones_evento_uuid ON public.correcciones (evento_uuid);
+
 -- 2. Credencial inicial de SUPERUSUARIO (__SUPER__)
 -- IMPORTANTE: Sustituye PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar.
 -- Si ya existe __SUPER__, esta sentencia NO la sobrescribe.
