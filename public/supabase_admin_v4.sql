@@ -689,40 +689,46 @@ BEGIN
     v_uuid := gen_random_uuid()::text;
   END IF;
 
-  INSERT INTO public.correcciones (
-    evento_uuid, equipo_id, seq, firma, hash_ver, ref_uuid, momento_utc,
-    timestamp_sellado, timestamp_utc, accion, registro_id, correccion_ref,
-    num_empleado, nombre_apellidos, fecha, hora, tipo_registro, motivo,
-    documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
-  )
-  VALUES (
-    v_uuid,
-    NULLIF(btrim(COALESCE(p_correccion->>'equipo_id', '')), ''),
-    NULLIF((p_correccion->>'seq')::INTEGER, 0),
-    NULLIF(btrim(COALESCE(p_correccion->>'firma', '')), ''),
-    COALESCE((p_correccion->>'hash_ver')::INTEGER, 3),
-    NULLIF(btrim(COALESCE(p_correccion->>'ref_uuid', '')), ''),
-    NULLIF(btrim(COALESCE(p_correccion->>'momento_utc', '')), ''),
-    COALESCE(NULLIF(btrim(p_correccion->>'timestamp_sellado'), ''), v_recibido),
-    COALESCE(NULLIF(btrim(p_correccion->>'timestamp_utc'), ''), v_recibido),
-    v_accion,
-    (p_correccion->>'registro_id')::BIGINT,
-    (p_correccion->>'correccion_ref')::BIGINT,
-    v_num,
-    COALESCE(p_correccion->>'nombre_apellidos', ''),
-    COALESCE(p_correccion->>'fecha', ''),
-    COALESCE(p_correccion->>'hora', ''),
-    COALESCE(p_correccion->>'tipo_registro', ''),
-    v_motivo,
-    COALESCE(p_correccion->>'documento', ''),
-    COALESCE((p_correccion->>'conforme_trabajador')::INTEGER, 0),
-    COALESCE(NULLIF(btrim(p_correccion->>'autor'), ''), 'Admin Web'),
-    COALESCE(p_correccion->>'hash_evento', ''),
-    COALESCE(p_correccion->>'hash_anterior', ''),
-    v_now_utc
-  )
-  ON CONFLICT (evento_uuid) DO NOTHING
-  RETURNING id INTO v_id;
+  SELECT id INTO v_id
+  FROM public.correcciones
+  WHERE evento_uuid = v_uuid
+  LIMIT 1;
+
+  IF v_id IS NULL THEN
+    INSERT INTO public.correcciones (
+      evento_uuid, equipo_id, seq, firma, hash_ver, ref_uuid, momento_utc,
+      timestamp_sellado, timestamp_utc, accion, registro_id, correccion_ref,
+      num_empleado, nombre_apellidos, fecha, hora, tipo_registro, motivo,
+      documento, conforme_trabajador, autor, hash_evento, hash_anterior, recibido_utc
+    )
+    VALUES (
+      v_uuid,
+      NULLIF(btrim(COALESCE(p_correccion->>'equipo_id', '')), ''),
+      NULLIF((p_correccion->>'seq')::INTEGER, 0),
+      NULLIF(btrim(COALESCE(p_correccion->>'firma', '')), ''),
+      COALESCE((p_correccion->>'hash_ver')::INTEGER, 3),
+      NULLIF(btrim(COALESCE(p_correccion->>'ref_uuid', '')), ''),
+      NULLIF(btrim(COALESCE(p_correccion->>'momento_utc', '')), ''),
+      COALESCE(NULLIF(btrim(p_correccion->>'timestamp_sellado'), ''), v_recibido),
+      COALESCE(NULLIF(btrim(p_correccion->>'timestamp_utc'), ''), v_recibido),
+      v_accion,
+      (p_correccion->>'registro_id')::BIGINT,
+      (p_correccion->>'correccion_ref')::BIGINT,
+      v_num,
+      COALESCE(p_correccion->>'nombre_apellidos', ''),
+      COALESCE(p_correccion->>'fecha', ''),
+      COALESCE(p_correccion->>'hora', ''),
+      COALESCE(p_correccion->>'tipo_registro', ''),
+      v_motivo,
+      COALESCE(p_correccion->>'documento', ''),
+      COALESCE((p_correccion->>'conforme_trabajador')::INTEGER, 0),
+      COALESCE(NULLIF(btrim(p_correccion->>'autor'), ''), 'Admin Web'),
+      COALESCE(p_correccion->>'hash_evento', ''),
+      COALESCE(p_correccion->>'hash_anterior', ''),
+      v_now_utc
+    )
+    RETURNING id INTO v_id;
+  END IF;
 
   PERFORM public._ace_registrar_auditoria_sql(
     v_emp_cod,
