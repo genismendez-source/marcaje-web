@@ -5,6 +5,7 @@ import {
   claveEmpleado,
   construirFilas,
   dateKeyFromDate,
+  etiquetaComputoPermiso,
   exportarEventosCsv,
   exportarFilasCsv,
   exportarMensualCsv,
@@ -18,6 +19,7 @@ import type {
   CorreccionV3,
   Empleado,
   Empresa,
+  PermisoNube,
   RegistroV3,
 } from '../ace/types';
 
@@ -27,6 +29,7 @@ interface HistoryViewProps {
   empleados: Record<string, Empleado>;
   registros: RegistroV3[];
   correcciones: CorreccionV3[];
+  permisos: PermisoNube[];
   esModoJefe: boolean;
   esClaveJefe: boolean;
   empleadoFijo: string;
@@ -52,6 +55,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   empleados,
   registros,
   correcciones,
+  permisos,
   esModoJefe,
   esClaveJefe,
   empleadoFijo,
@@ -119,6 +123,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     return correcciones.filter((c) => separarClaveEmpleado(c.num_empleado)[0] === scopeEmpresa);
   }, [correcciones, scopeEmpresa]);
 
+  const permisosScope = useMemo(() => {
+    if (!scopeEmpresa) return permisos;
+    return permisos.filter((p) => separarClaveEmpleado(p.num_empleado)[0] === scopeEmpresa);
+  }, [permisos, scopeEmpresa]);
+
   const numFiltroEfectivo = esModoConsulta
     ? filtroEmpJefe === 'TODOS'
       ? undefined
@@ -156,6 +165,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       registros: registrosScope,
       correcciones: correccionesScope,
       empleados,
+      permisos: permisosScope,
       desde: desde || undefined,
       hasta: hasta || undefined,
       numFiltro: numFiltroEfectivo,
@@ -166,6 +176,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     registrosScope,
     correccionesScope,
     empleados,
+    permisosScope,
     desde,
     hasta,
     numFiltroEfectivo,
@@ -187,8 +198,17 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       .reverse();
   }, [puedeVerDatos, registrosScope, correccionesScope, numFiltroEfectivo, desde, hasta]);
 
-  const totalHorasPeriodo = useMemo(
-    () => filas.reduce((acc, f) => acc + f.trabajo_s, 0),
+  const totalesPeriodo = useMemo(
+    () =>
+      filas.reduce(
+        (acc, f) => ({
+          trabajadas: acc.trabajadas + f.trabajo_s,
+          retribuidos: acc.retribuidos + f.permiso_retribuido_s,
+          descontar: acc.descontar + f.permiso_descontar_s,
+          computables: acc.computables + f.computable_s,
+        }),
+        {trabajadas: 0, retribuidos: 0, descontar: 0, computables: 0},
+      ),
     [filas],
   );
 
@@ -376,7 +396,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </div>
           <div className="text-right text-xs text-slate-700 tabular-nums">
             <p>Periodo: {desde || 'Inicio'} a {hasta || 'Hoy'}</p>
-            <p>Total: {fmtHm(totalHorasPeriodo)} · {filas.length} jornadas</p>
+            <p>
+              Trabajadas: {fmtHm(totalesPeriodo.trabajadas)} · Perm. retrib.: {fmtHm(totalesPeriodo.retribuidos)} · Total computable: {fmtHm(totalesPeriodo.computables)}
+              {totalesPeriodo.descontar > 0 ? ` · A descontar: ${fmtHm(totalesPeriodo.descontar)}` : ''}
+            </p>
           </div>
         </div>
         <p className="text-[11px] text-slate-500 mt-2">
@@ -396,8 +419,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 : `Mis marcajes · ${empleados[empleadoAutorizadoValido!]?.nombre || empleadoAutorizadoValido}`}
             </h1>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              {filas.length} jornadas · {fmtHm(totalHorasPeriodo)} trabajadas en el periodo ·{' '}
-              {eventosFiltrados.length} eventos efectivos
+              {filas.length} jornadas · {fmtHm(totalesPeriodo.trabajadas)} trab. efectivas ·{' '}
+              {fmtHm(totalesPeriodo.retribuidos)} perm. retribuidos ·{' '}
+              {totalesPeriodo.descontar > 0 ? `${fmtHm(totalesPeriodo.descontar)} a descontar · ` : ''}
+              <strong className="text-slate-700">{fmtHm(totalesPeriodo.computables)} total computable</strong>
             </p>
           </div>
 
@@ -555,14 +580,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       <th className="py-3 px-3 whitespace-nowrap">Pausa</th>
                       <th className="py-3 px-3 whitespace-nowrap">Entrada T</th>
                       <th className="py-3 px-3 whitespace-nowrap">Salida T</th>
-                      <th className="py-3 px-4 whitespace-nowrap text-right">Total</th>
-                      <th className="py-3 px-4 whitespace-nowrap text-right">Extra</th>
+                      <th className="py-3 px-3 whitespace-nowrap">Permisos</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Trabajadas</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Computable</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Extra</th>
                       <th className="py-3 px-4 whitespace-nowrap">Incidencias</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 tabular-nums">
                     {filas.map((f) => (
-                      <tr key={`${f.dateKey}-${f.num}`} className="hover:bg-slate-50/70">
+                      <tr key={`${f.dateKey}-${f.num}`} className="hover:bg-slate-50/70 align-top">
                         <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
                           {f.fecha}
                         </td>
@@ -578,10 +605,58 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                         </td>
                         <td className="py-3 px-3 font-mono text-xs text-slate-800 whitespace-nowrap">{f.ent_t}</td>
                         <td className="py-3 px-3 font-mono text-xs text-slate-800 whitespace-nowrap">{f.sal_t}</td>
-                        <td className="py-3 px-4 font-mono text-xs font-bold text-slate-900 text-right whitespace-nowrap">
-                          {fmtHm(f.trabajo_s)}
+                        <td className="py-3 px-3 text-xs min-w-[180px]">
+                          {f.permisosDetalle.length === 0 ? (
+                            <span className="text-slate-400">—</span>
+                          ) : (
+                            <ul className="space-y-1">
+                              {f.permisosDetalle.map((d) => (
+                                <li key={`${d.id}-${d.hora_inicio}`} className="leading-snug">
+                                  <span className="font-semibold text-slate-800">{d.concepto_nombre}</span>{' '}
+                                  <span className="font-mono text-slate-500">
+                                    {d.hora_inicio.slice(0, 5)}
+                                    {d.hora_fin ? `–${d.hora_fin.slice(0, 5)}` : ''} ({fmtHm(d.duracion_s)})
+                                  </span>{' '}
+                                  <span
+                                    className={`font-semibold ${
+                                      d.estado === 'RECHAZADO' || d.computo === 'DESCONTAR'
+                                        ? 'text-rose-700'
+                                        : d.estado === 'PENDIENTE'
+                                          ? 'text-amber-700'
+                                          : d.computo === 'TRABAJO_EFECTIVO'
+                                            ? 'text-emerald-700'
+                                            : 'text-sky-700'
+                                    }`}
+                                  >
+                                    ·{' '}
+                                    {d.estado === 'PENDIENTE'
+                                      ? 'Pendiente'
+                                      : d.estado === 'RECHAZADO'
+                                        ? 'Rechazado'
+                                        : etiquetaComputoPermiso(d.computo)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
                         </td>
-                        <td className="py-3 px-4 font-mono text-xs text-slate-600 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 font-mono text-xs text-slate-700 text-right whitespace-nowrap">
+                          <div>{fmtHm(f.trabajo_s)}</div>
+                          {f.permiso_descontar_s > 0 && (
+                            <div className="text-[11px] text-rose-700">
+                              -{fmtHm(f.permiso_descontar_s)} desc.
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-mono text-xs font-bold text-slate-900 text-right whitespace-nowrap">
+                          <div>{fmtHm(f.computable_s)}</div>
+                          {f.permiso_retribuido_s > 0 && (
+                            <div className="text-[11px] font-normal text-sky-700">
+                              +{fmtHm(f.permiso_retribuido_s)} retrib.
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-mono text-xs text-slate-600 text-right whitespace-nowrap">
                           {f.extra_s !== null ? fmtHm(f.extra_s) : '—'}
                         </td>
                         <td className="py-3 px-4 text-xs text-amber-800">
@@ -679,24 +754,42 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                       <th className="py-3 px-4 whitespace-nowrap">Mes</th>
                       <th className="py-3 px-4 whitespace-nowrap">Empleado</th>
-                      <th className="py-3 px-4 whitespace-nowrap text-right">Días</th>
-                      <th className="py-3 px-4 whitespace-nowrap text-right">Total horas</th>
-                      <th className="py-3 px-4 whitespace-nowrap text-right">Horas extra</th>
-                      <th className="py-3 px-4 whitespace-nowrap text-right">Días incidencias</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Días</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Trabajadas</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Perm. retrib.</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">A descontar</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Computable</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Permisos (desglose)</th>
+                      <th className="py-3 px-3 whitespace-nowrap text-right">Extra</th>
+                      <th className="py-3 px-4 whitespace-nowrap text-right">Incid.</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 tabular-nums">
                     {resumenMes.map((r) => (
                       <tr key={`${r.mes}-${r.num}`} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900">{r.mes}</td>
-                        <td className="py-3 px-4 text-xs text-slate-800">
+                        <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
+                          {r.mes}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-800 whitespace-nowrap">
                           <span className="font-mono text-slate-500">{r.num}</span> · {r.nombre}
                         </td>
-                        <td className="py-3 px-4 font-mono text-xs text-right text-slate-800">{r.dias}</td>
-                        <td className="py-3 px-4 font-mono text-xs font-bold text-right text-slate-900">
+                        <td className="py-3 px-3 font-mono text-xs text-right text-slate-800">{r.dias}</td>
+                        <td className="py-3 px-3 font-mono text-xs text-right text-slate-700 whitespace-nowrap">
                           {fmtHm(r.trabajo_s)}
                         </td>
-                        <td className="py-3 px-4 font-mono text-xs text-right text-slate-700">
+                        <td className="py-3 px-3 font-mono text-xs text-right text-sky-700 whitespace-nowrap">
+                          {r.permiso_retribuido_s > 0 ? fmtHm(r.permiso_retribuido_s) : '—'}
+                        </td>
+                        <td className="py-3 px-3 font-mono text-xs text-right text-rose-700 whitespace-nowrap">
+                          {r.permiso_descontar_s > 0 ? fmtHm(r.permiso_descontar_s) : '—'}
+                        </td>
+                        <td className="py-3 px-3 font-mono text-xs font-bold text-right text-slate-900 whitespace-nowrap">
+                          {fmtHm(r.computable_s)}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-700 min-w-[180px]">
+                          {r.permisosResumen || <span className="text-slate-400">—</span>}
+                        </td>
+                        <td className="py-3 px-3 font-mono text-xs text-right text-slate-700 whitespace-nowrap">
                           {r.extra_definido ? fmtHm(r.extra_s) : '—'}
                         </td>
                         <td className="py-3 px-4 font-mono text-xs text-right text-slate-700">

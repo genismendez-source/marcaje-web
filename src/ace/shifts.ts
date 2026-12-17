@@ -5,15 +5,24 @@ import {
   SEP_EMPRESA,
   TIPOS_VALIDOS,
   TRANSICIONES,
+  type ComputoPermiso,
   type CorreccionV3,
   type Empleado,
   type EstadoEmpleado,
   type EventoEfectivo,
   type FilaJornada,
+  type PermisoDetalleDia,
+  type PermisoNube,
   type RegistroV3,
   type ResumenMensual,
   type TipoRegistro,
 } from './types';
+
+export function etiquetaComputoPermiso(c: ComputoPermiso): string {
+  if (c === 'TRABAJO_EFECTIVO') return 'Trabajo efectivo';
+  if (c === 'DESCONTAR') return 'A descontar';
+  return 'Retribuido';
+}
 
 export function separarClaveEmpleado(clave: string, empresaBase = '001'): [string, string] {
   const c = String(clave || '');
@@ -361,32 +370,82 @@ export function calcularTrabajo(
   };
 }
 
+function matchPermisoDePausa(
+  iniEv: EventoEfectivo,
+  permisosEmp: PermisoNube[],
+): PermisoNube | null {
+  if (permisosEmp.length === 0) return null;
+  if (iniEv.evento_uuid) {
+    const porUuid = permisosEmp.find((p) => p.reg_inicio_uuid === iniEv.evento_uuid);
+    if (porUuid) return porUuid;
+  }
+  const fechaEv = fechaEsFromDateKey(dateKeyFromDate(iniEv.dt));
+  for (const p of permisosEmp) {
+    if (p.fecha !== fechaEv) continue;
+    if (p.reg_inicio_uuid && iniEv.evento_uuid && p.reg_inicio_uuid !== iniEv.evento_uuid) continue;
+    const dtIni = parseFechaHoraEs(p.fecha, p.hora_inicio);
+    if (!dtIni) continue;
+    if (Math.abs(dtIni.getTime() - iniEv.dt.getTime()) <= 180_000) {
+      return p;
+    }
+  }
+  return null;
+}
+
+function esEventoDePermiso(ev: EventoEfectivo, permisosEmp: PermisoNube[]): boolean {
+  if (ev.origen === 'PERMISO_SALIDA' || ev.origen === 'PERMISO_REGRESO') return true;
+  if (ev.evento_uuid && permisosEmp.some((p) => p.reg_inicio_uuid === ev.evento_uuid || p.reg_fin_uuid === ev.evento_uuid)) {
+    return true;
+  }
+  return Boolean(ev.tipo === 'INICIO PAUSA' && matchPermisoDePausa(ev, permisosEmp));
+}
+
 export function estadoEmpleado(
   registros: RegistroV3[],
   correcciones: CorreccionV3[],
   numEmpleado: string,
   ahoraMs = Date.now(),
-): {estado: EstadoEmpleado; ultimo: EventoEfectivo | null; pausaCompletada: boolean} {
+  permisos: PermisoNube[] = [],
+): {
+  estado: EstadoEmpleado;
+  ultimo: EventoEfectivo | null;
+  pausaCompletada: boolean;
+  permisoActivo: PermisoNube | null;
+} {
   const {eventos} = cargarEventosEfectivos(registros, correcciones, numEmpleado);
   if (eventos.length === 0) {
-    return {estado: 'FUERA', ultimo: null, pausaCompletada: false};
+    return {estado: 'FUERA', ultimo: null, pausaCompletada: false, permisoActivo: null};
   }
+  const permisosEmp = permisos.filter((p) => p.num_empleado === numEmpleado);
   const ultimo = eventos[eventos.length - 1];
   const est = ESTADO_TRAS[ultimo.tipo];
   if (est !== 'FUERA' && (ahoraMs - ultimo.tsMs) / 3_600_000 > MAX_HORAS_JORNADA_ABIERTA) {
-    return {estado: 'CADUCADA', ultimo, pausaCompletada: false};
+    return {estado: 'CADUCADA', ultimo, pausaCompletada: false, permisoActivo: null};
   }
 
   let pausaCompletada = false;
   if (est === 'DENTRO') {
     const grupos = agruparJornadas(eventos);
     const actual = grupos[grupos.length - 1]?.eventos ?? [];
-    const tieneIni = actual.some((e) => e.tipo === 'INICIO PAUSA');
-    const tieneFin = actual.some((e) => e.tipo === 'FIN PAUSA');
+    const tieneIni = actual.some(
+      (e) => e.tipo === 'INICIO PAUSA' && !esEventoDePermiso(e, permisosEmp),
+    );
+    const tieneFin = actual.some(
+      (e) => e.tipo === 'FIN PAUSA' && !esEventoDePermiso(e, permisosEmp),
+    );
     pausaCompletada = tieneIni && tieneFin;
   }
 
-  return {estado: est, ultimo, pausaCompletada};
+  let permisoActivo: PermisoNube | null = null;
+  if (est === 'PAUSA') {
+    permisoActivo =
+      matchPermisoDePausa(ultimo, permisosEmp) ||
+      (ultimo.origen === 'PERMISO_SALIDA'
+        ? permisosEmp.find((p) => !p.hora_fin && p.fecha === fechaEsFromDateKey(dateKeyFromDate(ultimo.dt))) ?? null
+        : null);
+  }
+
+  return {estado: est, ultimo, pausaCompletada, permisoActivo};
 }
 
 function formatHmWithOffset(ev: EventoEfectivo, baseDate: Date): string {
@@ -398,10 +457,233 @@ function formatHmWithOffset(ev: EventoEfectivo, baseDate: Date): string {
   return dias > 0 ? `${hh}:${mm} (+${dias}d)` : `${hh}:${mm}`;
 }
 
+function calcularTrabajoConPermisos(
+  evs: EventoEfectivo[],
+  ahoraMs: number,
+  pausaComputa: boolean,
+  permisosEmp: PermisoNube[],
+  fechaEs: string,
+  maxHoras = MAX_HORAS_JORNADA_ABIERTA,
+): {
+  trabajo_base_s: number;
+  pausa_s: number;
+  permiso_efectivo_s: number;
+  permiso_retribuido_s: number;
+  permiso_descontar_s: number;
+  permiso_pendiente_s: number;
+  permisosDetalle: PermisoDetalleDia[];
+  ordinariosIni: EventoEfectivo[];
+  ordinariosFin: EventoEfectivo[];
+  abierta: boolean;
+  en_curso: boolean;
+} {
+  let workStart: number | null = null;
+  let pauseStart: number | null = null;
+  let pauseIniEv: EventoEfectivo | null = null;
+  let pausePermiso: PermisoNube | null = null;
+
+  let trabajoBase = 0;
+  let pausaOrd = 0;
+  let permisoEfectivo = 0;
+  let permisoRetribuido = 0;
+  let permisoDescontar = 0;
+  let permisoPendiente = 0;
+  let estado: 'FUERA' | 'DENTRO' | 'PAUSA' = 'FUERA';
+
+  const permisosDetalle: PermisoDetalleDia[] = [];
+  const consumidos = new Set<string>();
+  const ordinariosIni: EventoEfectivo[] = [];
+  const ordinariosFin: EventoEfectivo[] = [];
+
+  const acumularPermisoIntervalo = (
+    dur_s: number,
+    iniEv: EventoEfectivo,
+    finEv: EventoEfectivo | null,
+    perm: PermisoNube | null,
+  ) => {
+    const dur = Math.max(0, dur_s);
+    const hIni = iniEv.dt.toTimeString().slice(0, 8);
+    const hFin = finEv ? finEv.dt.toTimeString().slice(0, 8) : perm?.hora_fin || '';
+    if (perm) {
+      consumidos.add(perm.id);
+      if (perm.estado === 'RECHAZADO') {
+        permisoDescontar += dur;
+      } else if (perm.estado === 'PENDIENTE') {
+        permisoPendiente += dur;
+      } else if (perm.computo === 'TRABAJO_EFECTIVO') {
+        permisoEfectivo += dur;
+      } else if (perm.computo === 'PERMISO_RETRIBUIDO') {
+        permisoRetribuido += dur;
+      } else {
+        permisoDescontar += dur;
+      }
+      permisosDetalle.push({
+        id: perm.id,
+        concepto_nombre: perm.concepto_nombre,
+        computo: perm.computo,
+        estado: perm.estado,
+        hora_inicio: perm.hora_inicio || hIni,
+        hora_fin: hFin,
+        duracion_s: dur,
+        origen: perm.origen,
+        motivo: perm.motivo,
+      });
+    } else {
+      permisoPendiente += dur;
+      permisosDetalle.push({
+        id: iniEv.evento_uuid || iniEv.id,
+        concepto_nombre: 'Salida autorizada',
+        computo: 'PERMISO_RETRIBUIDO',
+        estado: 'PENDIENTE',
+        hora_inicio: hIni,
+        hora_fin: hFin,
+        duracion_s: dur,
+        origen: 'EMPLEADO',
+      });
+    }
+  };
+
+  for (const ev of evs) {
+    const t = ev.tipo;
+    const ts = ev.tsMs;
+    if (t === 'ENTRADA' && estado === 'FUERA') {
+      workStart = ts;
+      estado = 'DENTRO';
+    } else if (t === 'INICIO PAUSA' && estado === 'DENTRO') {
+      if (workStart !== null) trabajoBase += (ts - workStart) / 1000;
+      workStart = null;
+      pauseStart = ts;
+      pauseIniEv = ev;
+      pausePermiso = matchPermisoDePausa(ev, permisosEmp);
+      if (!pausePermiso && ev.origen !== 'PERMISO_SALIDA') {
+        ordinariosIni.push(ev);
+      }
+      estado = 'PAUSA';
+    } else if (t === 'FIN PAUSA' && estado === 'PAUSA') {
+      if (pauseStart !== null && pauseIniEv) {
+        const dur = (ts - pauseStart) / 1000;
+        if (pausePermiso || pauseIniEv.origen === 'PERMISO_SALIDA' || ev.origen === 'PERMISO_REGRESO') {
+          acumularPermisoIntervalo(dur, pauseIniEv, ev, pausePermiso);
+        } else {
+          pausaOrd += dur;
+          ordinariosFin.push(ev);
+        }
+      }
+      pauseStart = null;
+      pauseIniEv = null;
+      pausePermiso = null;
+      workStart = ts;
+      estado = 'DENTRO';
+    } else if (t === 'SALIDA') {
+      if (estado === 'DENTRO') {
+        if (workStart !== null) trabajoBase += (ts - workStart) / 1000;
+        workStart = null;
+        estado = 'FUERA';
+      } else if (estado === 'PAUSA') {
+        if (pauseStart !== null && pauseIniEv) {
+          const dur = (ts - pauseStart) / 1000;
+          if (pausePermiso || pauseIniEv.origen === 'PERMISO_SALIDA') {
+            acumularPermisoIntervalo(dur, pauseIniEv, ev, pausePermiso);
+          } else {
+            pausaOrd += dur;
+          }
+        }
+        pauseStart = null;
+        pauseIniEv = null;
+        pausePermiso = null;
+        estado = 'FUERA';
+      }
+    }
+  }
+
+  const abierta = estado !== 'FUERA';
+  let en_curso = false;
+  if (abierta && evs.length > 0) {
+    const ultimo = evs[evs.length - 1];
+    if ((ahoraMs - ultimo.tsMs) / 1000 <= maxHoras * 3600) {
+      en_curso = true;
+      if (estado === 'DENTRO' && workStart !== null) {
+        trabajoBase += (ahoraMs - workStart) / 1000;
+      } else if (estado === 'PAUSA' && pauseStart !== null && pauseIniEv) {
+        const dur = (ahoraMs - pauseStart) / 1000;
+        if (pausePermiso || pauseIniEv.origen === 'PERMISO_SALIDA') {
+          acumularPermisoIntervalo(dur, pauseIniEv, null, pausePermiso);
+        } else {
+          pausaOrd += dur;
+        }
+      }
+    }
+  }
+
+  // Añadir permisos preautorizados / clasificados manualmente que no generaron INICIO/FIN PAUSA
+  for (const p of permisosEmp) {
+    if (p.fecha !== fechaEs || consumidos.has(p.id) || p.estado === 'RECHAZADO') continue;
+    if (!p.hora_inicio || !p.hora_fin) continue;
+    const iniDt = parseFechaHoraEs(p.fecha, p.hora_inicio);
+    const finDt = parseFechaHoraEs(p.fecha, p.hora_fin);
+    if (!iniDt || !finDt || finDt.getTime() <= iniDt.getTime()) continue;
+    const dur = (finDt.getTime() - iniDt.getTime()) / 1000;
+    if (p.estado === 'PENDIENTE') {
+      permisoPendiente += dur;
+    } else if (p.computo === 'TRABAJO_EFECTIVO') {
+      permisoEfectivo += dur;
+    } else if (p.computo === 'PERMISO_RETRIBUIDO') {
+      permisoRetribuido += dur;
+    } else {
+      permisoDescontar += dur;
+    }
+    permisosDetalle.push({
+      id: p.id,
+      concepto_nombre: p.concepto_nombre,
+      computo: p.computo,
+      estado: p.estado,
+      hora_inicio: p.hora_inicio,
+      hora_fin: p.hora_fin,
+      duracion_s: dur,
+      origen: p.origen,
+      motivo: p.motivo,
+    });
+  }
+
+  return {
+    trabajo_base_s: Math.max(0, trabajoBase),
+    pausa_s: Math.max(0, pausaOrd),
+    permiso_efectivo_s: Math.max(0, permisoEfectivo),
+    permiso_retribuido_s: Math.max(0, permisoRetribuido),
+    permiso_descontar_s: Math.max(0, permisoDescontar),
+    permiso_pendiente_s: Math.max(0, permisoPendiente),
+    permisosDetalle,
+    ordinariosIni,
+    ordinariosFin,
+    abierta,
+    en_curso,
+  };
+}
+
+function resumirPermisosDetalle(detalles: PermisoDetalleDia[]): string {
+  if (detalles.length === 0) return '';
+  return detalles
+    .map((d) => {
+      const est =
+        d.estado === 'PENDIENTE'
+          ? ' · Pend.'
+          : d.estado === 'RECHAZADO'
+            ? ' · Rech.'
+            : d.computo === 'DESCONTAR'
+              ? ' · Desc.'
+              : d.computo === 'TRABAJO_EFECTIVO'
+                ? ' · Efect.'
+                : ' · Retrib.';
+      return `${d.concepto_nombre} (${fmtHm(d.duracion_s)}${est})`;
+    })
+    .join('; ');
+}
+
 export function construirFilas(params: {
   registros: RegistroV3[];
   correcciones: CorreccionV3[];
   empleados: Record<string, Empleado>;
+  permisos?: PermisoNube[];
   desde?: string; // YYYY-MM-DD
   hasta?: string; // YYYY-MM-DD
   numFiltro?: string;
@@ -410,6 +692,7 @@ export function construirFilas(params: {
 }): FilaJornada[] {
   const ahoraMs = params.ahoraMs ?? Date.now();
   const pausaComputa = Boolean(params.pausaComputa);
+  const permisosLista = params.permisos ?? [];
   const {eventos, infoCorr} = cargarEventosEfectivos(
     params.registros,
     params.correcciones,
@@ -424,18 +707,37 @@ export function construirFilas(params: {
     else porEmp.set(ev.num, [ev]);
   }
 
+  const permisosPorEmp = new Map<string, PermisoNube[]>();
+  for (const p of permisosLista) {
+    if (params.numFiltro && p.num_empleado !== params.numFiltro) continue;
+    const arr = permisosPorEmp.get(p.num_empleado);
+    if (arr) arr.push(p);
+    else permisosPorEmp.set(p.num_empleado, [p]);
+  }
+
   const filas: FilaJornada[] = [];
+  const fechasCubiertas = new Set<string>();
+
   for (const [num, evs] of porEmp.entries()) {
     const horasRef = params.empleados[num]?.jornada_horas;
+    const permisosEmp = permisosPorEmp.get(num) ?? [];
     for (const g of agruparJornadas(evs)) {
       if (params.desde && g.dateKey < params.desde) continue;
       if (params.hasta && g.dateKey > params.hasta) continue;
 
-      const calc = calcularTrabajo(g.eventos, ahoraMs, pausaComputa);
+      fechasCubiertas.add(`${num}|${g.dateKey}`);
+      const fechaEs = fechaEsFromDateKey(g.dateKey);
+      const calc = calcularTrabajoConPermisos(
+        g.eventos,
+        ahoraMs,
+        pausaComputa,
+        permisosEmp,
+        fechaEs,
+      );
       const ent = g.eventos.filter((e) => e.tipo === 'ENTRADA');
       const sal = g.eventos.filter((e) => e.tipo === 'SALIDA');
-      const ipa = g.eventos.filter((e) => e.tipo === 'INICIO PAUSA');
-      const fpa = g.eventos.filter((e) => e.tipo === 'FIN PAUSA');
+      const ipa = calc.ordinariosIni;
+      const fpa = calc.ordinariosFin;
 
       let sal_m = sal[0] ? formatHmWithOffset(sal[0], g.fechaDate) : '--:--';
       let sal_t = sal[1] ? formatHmWithOffset(sal[1], g.fechaDate) : '--:--';
@@ -444,7 +746,6 @@ export function construirFilas(params: {
         else if (ent.length >= 2 && sal.length === 1) sal_t = 'Trabajando…';
       }
 
-      const fechaEs = fechaEsFromDateKey(g.dateKey);
       const incid = new Set<string>(g.anom);
       if (calc.abierta && !calc.en_curso) incid.add('Jornada sin cerrar');
       if (g.eventos.some((e) => e.corr && !e.auto) || infoCorr.has(`${num}|${fechaEs}`)) {
@@ -454,10 +755,18 @@ export function construirFilas(params: {
       if (g.eventos.some((e) => e.corr && !e.auto && !e.conforme)) {
         incid.add('Sin conformidad trabajador');
       }
+      if (calc.permiso_pendiente_s > 0 || calc.permisosDetalle.some((d) => d.estado === 'PENDIENTE')) {
+        incid.add('Permiso pendiente');
+      }
 
+      const trabajoTotal =
+        calc.trabajo_base_s +
+        (pausaComputa ? calc.pausa_s : 0) +
+        calc.permiso_efectivo_s;
+      const computableTotal = trabajoTotal + calc.permiso_retribuido_s;
       const extra =
         typeof horasRef === 'number' && horasRef > 0
-          ? Math.max(0, calc.trabajo_s - horasRef * 3600)
+          ? Math.max(0, computableTotal - horasRef * 3600)
           : null;
 
       const primero = g.eventos[0];
@@ -474,13 +783,83 @@ export function construirFilas(params: {
         fin_p: fpa[0] ? formatHmWithOffset(fpa[0], g.fechaDate) : '--:--',
         ent_t: ent[1] ? formatHmWithOffset(ent[1], g.fechaDate) : '--:--',
         sal_t,
-        trabajo_s: calc.trabajo_s,
+        trabajo_s: trabajoTotal,
         pausa_s: calc.pausa_s,
+        permiso_efectivo_s: calc.permiso_efectivo_s,
+        permiso_retribuido_s: calc.permiso_retribuido_s,
+        permiso_descontar_s: calc.permiso_descontar_s,
+        permiso_pendiente_s: calc.permiso_pendiente_s,
+        computable_s: computableTotal,
+        permisosResumen: resumirPermisosDetalle(calc.permisosDetalle),
+        permisosDetalle: calc.permisosDetalle,
         extra_s: extra,
         incid: Array.from(incid).sort().join(', '),
         en_curso: calc.en_curso,
       });
     }
+  }
+
+  // Incluir días completos con permisos preautorizados / registrados sin marcajes ese día
+  const huerfanos = new Map<string, PermisoNube[]>();
+  for (const p of permisosLista) {
+    if (params.numFiltro && p.num_empleado !== params.numFiltro) continue;
+    if (p.estado === 'RECHAZADO') continue;
+    const dt = parseFechaHoraEs(p.fecha, p.hora_inicio || '00:00:00');
+    if (!dt) continue;
+    const dk = dateKeyFromDate(dt);
+    if (params.desde && dk < params.desde) continue;
+    if (params.hasta && dk > params.hasta) continue;
+    const empFechaKey = `${p.num_empleado}|${dk}`;
+    if (fechasCubiertas.has(empFechaKey)) continue;
+    const arr = huerfanos.get(empFechaKey);
+    if (arr) arr.push(p);
+    else huerfanos.set(empFechaKey, [p]);
+  }
+
+  for (const [empFechaKey, perms] of huerfanos.entries()) {
+    const [num, dk] = empFechaKey.split('|');
+    const emp = params.empleados[num];
+    const calc = calcularTrabajoConPermisos(
+      [],
+      ahoraMs,
+      pausaComputa,
+      perms,
+      fechaEsFromDateKey(dk),
+    );
+    if (calc.permisosDetalle.length === 0) continue;
+    const trabajoTotal = calc.permiso_efectivo_s;
+    const computableTotal = trabajoTotal + calc.permiso_retribuido_s;
+    const horasRef = emp?.jornada_horas;
+    const extra =
+      typeof horasRef === 'number' && horasRef > 0
+        ? Math.max(0, computableTotal - horasRef * 3600)
+        : null;
+    filas.push({
+      dateKey: dk,
+      fecha: fechaEsFromDateKey(dk),
+      num,
+      nombre: emp?.nombre || num,
+      dep: emp?.departamento || '',
+      jornada: emp?.jornada || 'Normal',
+      ent_m: '--:--',
+      sal_m: '--:--',
+      ini_p: '--:--',
+      fin_p: '--:--',
+      ent_t: '--:--',
+      sal_t: '--:--',
+      trabajo_s: trabajoTotal,
+      pausa_s: 0,
+      permiso_efectivo_s: calc.permiso_efectivo_s,
+      permiso_retribuido_s: calc.permiso_retribuido_s,
+      permiso_descontar_s: calc.permiso_descontar_s,
+      permiso_pendiente_s: calc.permiso_pendiente_s,
+      computable_s: computableTotal,
+      permisosResumen: resumirPermisosDetalle(calc.permisosDetalle),
+      permisosDetalle: calc.permisosDetalle,
+      extra_s: extra,
+      incid: calc.permiso_pendiente_s > 0 ? 'Permiso pendiente' : '',
+      en_curso: false,
+    });
   }
 
   filas.sort((a, b) => {
@@ -492,6 +871,7 @@ export function construirFilas(params: {
 
 export function resumenMensual(filas: FilaJornada[]): ResumenMensual[] {
   const map = new Map<string, ResumenMensual>();
+  const conceptosPorMesEmp = new Map<string, Map<string, number>>();
   for (const f of filas) {
     const mes = f.dateKey.slice(0, 7);
     const k = `${f.num}|${mes}`;
@@ -503,17 +883,41 @@ export function resumenMensual(filas: FilaJornada[]): ResumenMensual[] {
         mes,
         dias: 0,
         trabajo_s: 0,
+        permiso_efectivo_s: 0,
+        permiso_retribuido_s: 0,
+        permiso_descontar_s: 0,
+        computable_s: 0,
+        permisosResumen: '',
         extra_s: 0,
         extra_definido: true,
         incidencias: 0,
       };
       map.set(k, r);
+      conceptosPorMesEmp.set(k, new Map());
     }
     r.dias += 1;
     r.trabajo_s += f.trabajo_s;
+    r.permiso_efectivo_s += f.permiso_efectivo_s;
+    r.permiso_retribuido_s += f.permiso_retribuido_s;
+    r.permiso_descontar_s += f.permiso_descontar_s;
+    r.computable_s += f.computable_s;
     if (f.extra_s === null) r.extra_definido = false;
     else r.extra_s += f.extra_s;
     if (f.incid) r.incidencias += 1;
+
+    const bag = conceptosPorMesEmp.get(k)!;
+    for (const d of f.permisosDetalle) {
+      if (d.estado === 'RECHAZADO') continue;
+      bag.set(d.concepto_nombre, (bag.get(d.concepto_nombre) ?? 0) + d.duracion_s);
+    }
+  }
+  for (const [k, r] of map.entries()) {
+    const bag = conceptosPorMesEmp.get(k);
+    if (bag && bag.size > 0) {
+      r.permisosResumen = Array.from(bag.entries())
+        .map(([nom, seg]) => `${nom}: ${fmtHm(seg)}`)
+        .join(' · ');
+    }
   }
   return Array.from(map.values()).sort((a, b) => {
     if (a.mes !== b.mes) return b.mes.localeCompare(a.mes);
@@ -543,7 +947,11 @@ export function exportarFilasCsv(filas: FilaJornada[]): string {
     'Fin Pausa',
     'Entrada Tarde',
     'Salida Tarde',
-    'Total Horas',
+    'Trabajadas Efectivas',
+    'Permisos',
+    'Permisos Retribuidos',
+    'Permisos a Descontar',
+    'Total Computable',
     'Horas Extra',
     'Incidencias',
   ];
@@ -563,6 +971,10 @@ export function exportarFilasCsv(filas: FilaJornada[]): string {
         f.ent_t,
         f.sal_t,
         fmtHm(f.trabajo_s),
+        f.permisosResumen || '—',
+        fmtHm(f.permiso_retribuido_s),
+        fmtHm(f.permiso_descontar_s),
+        fmtHm(f.computable_s),
         f.extra_s !== null ? fmtHm(f.extra_s) : '—',
         f.incid,
       ]
@@ -579,7 +991,11 @@ export function exportarMensualCsv(resumen: ResumenMensual[]): string {
     'Nº Empleado',
     'Nombre y Apellidos',
     'Días trabajados',
-    'Total Horas',
+    'Trabajadas Efectivas',
+    'Permisos Retribuidos',
+    'Permisos a Descontar',
+    'Total Computable',
+    'Detalle Permisos',
     'Horas Extra',
     'Días con Incidencias',
   ];
@@ -592,6 +1008,10 @@ export function exportarMensualCsv(resumen: ResumenMensual[]): string {
         r.nombre,
         String(r.dias),
         fmtHm(r.trabajo_s),
+        fmtHm(r.permiso_retribuido_s),
+        fmtHm(r.permiso_descontar_s),
+        fmtHm(r.computable_s),
+        r.permisosResumen || '—',
         r.extra_definido ? fmtHm(r.extra_s) : '—',
         String(r.incidencias),
       ]

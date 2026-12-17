@@ -476,6 +476,109 @@ export async function adminVerificarAcceso(
   };
 }
 
+export function normalizarConceptoPermiso(r: Record<string, unknown>): import('./types').ConceptoPermisoNube {
+  const computoRaw = String(r.computo ?? 'PERMISO_RETRIBUIDO').trim().toUpperCase();
+  const computo: import('./types').ComputoPermiso =
+    computoRaw === 'TRABAJO_EFECTIVO' || computoRaw === 'DESCONTAR'
+      ? computoRaw
+      : 'PERMISO_RETRIBUIDO';
+  return {
+    id: String(r.id ?? ''),
+    empresa: String(r.empresa ?? '__GLOBAL__').trim().toUpperCase(),
+    codigo: String(r.codigo ?? '').trim(),
+    nombre: String(r.nombre ?? '').trim(),
+    computo,
+    requiere_aprobacion: r.requiere_aprobacion !== false,
+    requiere_justificante: Boolean(r.requiere_justificante),
+    activo: r.activo !== false,
+    actualizado: r.actualizado ? String(r.actualizado) : undefined,
+  };
+}
+
+export function normalizarPermiso(r: Record<string, unknown>): import('./types').PermisoNube {
+  const computoRaw = String(r.computo ?? 'PERMISO_RETRIBUIDO').trim().toUpperCase();
+  const computo: import('./types').ComputoPermiso =
+    computoRaw === 'TRABAJO_EFECTIVO' || computoRaw === 'DESCONTAR'
+      ? computoRaw
+      : 'PERMISO_RETRIBUIDO';
+  const estadoRaw = String(r.estado ?? 'PENDIENTE').trim().toUpperCase();
+  const estado: import('./types').EstadoPermiso =
+    estadoRaw === 'APROBADO' || estadoRaw === 'RECHAZADO' ? estadoRaw : 'PENDIENTE';
+  const origenRaw = String(r.origen ?? 'EMPLEADO').trim().toUpperCase();
+  const origen: import('./types').OrigenPermiso =
+    origenRaw === 'ADMIN_PREAUTORIZADO' || origenRaw === 'ADMIN_CLASIFICADO'
+      ? origenRaw
+      : 'EMPLEADO';
+  return {
+    id: String(r.id ?? ''),
+    empresa: String(r.empresa ?? '').trim().toUpperCase(),
+    num_empleado: String(r.num_empleado ?? '').trim(),
+    concepto_id: r.concepto_id ? String(r.concepto_id) : null,
+    concepto_codigo: String(r.concepto_codigo ?? '').trim(),
+    concepto_nombre: String(r.concepto_nombre ?? '').trim(),
+    computo,
+    fecha: String(r.fecha ?? '').trim(),
+    hora_inicio: String(r.hora_inicio ?? '').trim(),
+    hora_fin: String(r.hora_fin ?? '').trim(),
+    reg_inicio_uuid: String(r.reg_inicio_uuid ?? '').trim(),
+    reg_fin_uuid: String(r.reg_fin_uuid ?? '').trim(),
+    motivo: String(r.motivo ?? '').trim(),
+    justificante: String(r.justificante ?? '').trim(),
+    estado,
+    origen,
+    aprobado_por: String(r.aprobado_por ?? '').trim(),
+    creado_utc: r.creado_utc ? String(r.creado_utc) : undefined,
+    actualizado: r.actualizado ? String(r.actualizado) : undefined,
+    subido: true,
+  };
+}
+
+export async function listarConceptosYPermisosNube(cfg: CloudConfig): Promise<{
+  conceptos_permiso: import('./types').ConceptoPermisoNube[];
+  permisos: import('./types').PermisoNube[];
+}> {
+  const res =
+    (await llamarRpc<{
+      conceptos_permiso?: Array<Record<string, unknown>>;
+      permisos?: Array<Record<string, unknown>>;
+    } | null>(cfg, 'ace_listar_conceptos_y_permisos', {})) || {};
+  return {
+    conceptos_permiso: Array.isArray(res.conceptos_permiso)
+      ? res.conceptos_permiso.map(normalizarConceptoPermiso).filter((c) => c.id && c.nombre)
+      : [],
+    permisos: Array.isArray(res.permisos)
+      ? res.permisos.map(normalizarPermiso).filter((p) => p.id && p.num_empleado)
+      : [],
+  };
+}
+
+export async function registrarPermisoEmpleadoNube(
+  cfg: CloudConfig,
+  permiso: import('./types').PermisoNube,
+): Promise<import('./types').PermisoNube | null> {
+  const res = await llamarRpc<{ok?: boolean; permiso?: Record<string, unknown>}>(
+    cfg,
+    'ace_registrar_permiso_empleado',
+    {
+      p_payload: {
+        id: permiso.id,
+        accion: permiso.pendienteAccion || (permiso.hora_fin ? 'FINALIZAR' : 'INICIAR'),
+        num_empleado: permiso.num_empleado,
+        concepto_id: permiso.concepto_id || '',
+        fecha: permiso.fecha,
+        hora_inicio: permiso.hora_inicio,
+        hora_fin: permiso.hora_fin,
+        reg_inicio_uuid: permiso.reg_inicio_uuid,
+        reg_fin_uuid: permiso.reg_fin_uuid,
+        motivo: permiso.motivo,
+        justificante: permiso.justificante,
+      },
+    },
+    15_000,
+  );
+  return res?.permiso ? normalizarPermiso(res.permiso) : null;
+}
+
 export interface PanelAdminNube {
   rol: import('./types').AdminRole;
   empresa_alcance: string | null;
@@ -484,6 +587,8 @@ export interface PanelAdminNube {
   dispositivos: DispositivoNube[];
   festivos: import('./types').FestivoNube[];
   reglas: import('./types').ReglaEmpresaNube[];
+  conceptos_permiso: import('./types').ConceptoPermisoNube[];
+  permisos: import('./types').PermisoNube[];
   admins_configurados: import('./types').AdminCredencialResumen[];
   auditoria: import('./types').AuditoriaNube[];
 }
@@ -501,6 +606,8 @@ export async function adminObtenerPanel(
     dispositivos?: DispositivoNube[];
     festivos?: import('./types').FestivoNube[];
     reglas?: import('./types').ReglaEmpresaNube[];
+    conceptos_permiso?: Array<Record<string, unknown>>;
+    permisos?: Array<Record<string, unknown>>;
     admins_configurados?: import('./types').AdminCredencialResumen[];
     auditoria?: import('./types').AuditoriaNube[];
   }>(
@@ -528,6 +635,12 @@ export async function adminObtenerPanel(
     dispositivos: Array.isArray(res.dispositivos) ? res.dispositivos : [],
     festivos: Array.isArray(res.festivos) ? res.festivos : [],
     reglas: Array.isArray(res.reglas) ? res.reglas : [],
+    conceptos_permiso: Array.isArray(res.conceptos_permiso)
+      ? res.conceptos_permiso.map(normalizarConceptoPermiso).filter((c) => c.id && c.nombre)
+      : [],
+    permisos: Array.isArray(res.permisos)
+      ? res.permisos.map(normalizarPermiso).filter((p) => p.id && p.num_empleado)
+      : [],
     admins_configurados: Array.isArray(res.admins_configurados) ? res.admins_configurados : [],
     auditoria: Array.isArray(res.auditoria) ? res.auditoria : [],
   };
@@ -792,5 +905,102 @@ export async function adminProcesarMarcajesAutomaticos(
     total: Number(res?.total ?? 0),
     generados: Array.isArray(res?.generados) ? res.generados : [],
   };
+}
+
+export async function adminGuardarConcepto(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  concepto: {
+    id?: string;
+    empresa: string;
+    codigo: string;
+    nombre: string;
+    computo: import('./types').ComputoPermiso;
+    requiere_aprobacion: boolean;
+    requiere_justificante: boolean;
+    activo: boolean;
+  },
+): Promise<import('./types').ConceptoPermisoNube | null> {
+  const res = await llamarRpc<{ok: boolean; concepto?: Record<string, unknown>}>(
+    cfg,
+    'ace_admin_guardar_concepto',
+    {
+      p_admin_clave: session.adminClave,
+      p_concepto: concepto,
+    },
+    15_000,
+  );
+  return res?.concepto ? normalizarConceptoPermiso(res.concepto) : null;
+}
+
+export async function adminEliminarConcepto(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  conceptoId: string,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_eliminar_concepto',
+    {
+      p_admin_clave: session.adminClave,
+      p_id: conceptoId,
+    },
+    15_000,
+  );
+}
+
+export async function adminGuardarPermiso(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  permiso: {
+    id?: string;
+    num_empleado: string;
+    concepto_id: string;
+    fecha: string;
+    hora_inicio: string;
+    hora_fin: string;
+    motivo: string;
+    justificante: string;
+    origen: import('./types').OrigenPermiso;
+    estado: import('./types').EstadoPermiso;
+    reg_inicio_uuid?: string;
+    reg_fin_uuid?: string;
+  },
+): Promise<import('./types').PermisoNube | null> {
+  const res = await llamarRpc<{ok: boolean; permiso?: Record<string, unknown>}>(
+    cfg,
+    'ace_admin_guardar_permiso',
+    {
+      p_admin_clave: session.adminClave,
+      p_permiso: permiso,
+    },
+    15_000,
+  );
+  return res?.permiso ? normalizarPermiso(res.permiso) : null;
+}
+
+export async function adminResolverPermiso(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  params: {
+    id: string;
+    estado: import('./types').EstadoPermiso;
+    concepto_id?: string | null;
+    justificante?: string | null;
+  },
+): Promise<import('./types').PermisoNube | null> {
+  const res = await llamarRpc<{ok: boolean; permiso?: Record<string, unknown>}>(
+    cfg,
+    'ace_admin_resolver_permiso',
+    {
+      p_admin_clave: session.adminClave,
+      p_id: params.id,
+      p_estado: params.estado,
+      p_concepto_id: params.concepto_id ?? null,
+      p_justificante: params.justificante ?? null,
+    },
+    15_000,
+  );
+  return res?.permiso ? normalizarPermiso(res.permiso) : null;
 }
 

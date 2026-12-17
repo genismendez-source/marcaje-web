@@ -170,6 +170,60 @@ export interface EventoEfectivo {
   subido?: boolean;
 }
 
+export type ComputoPermiso = 'TRABAJO_EFECTIVO' | 'PERMISO_RETRIBUIDO' | 'DESCONTAR';
+
+export type EstadoPermiso = 'PENDIENTE' | 'APROBADO' | 'RECHAZADO';
+
+export type OrigenPermiso = 'EMPLEADO' | 'ADMIN_PREAUTORIZADO' | 'ADMIN_CLASIFICADO';
+
+export interface ConceptoPermisoNube {
+  id: string;
+  empresa: string; // '__GLOBAL__' o '001', etc.
+  codigo: string;
+  nombre: string;
+  computo: ComputoPermiso;
+  requiere_aprobacion: boolean;
+  requiere_justificante: boolean;
+  activo: boolean;
+  actualizado?: string;
+}
+
+export interface PermisoNube {
+  id: string;
+  empresa: string;
+  num_empleado: string;
+  concepto_id?: string | null;
+  concepto_codigo: string;
+  concepto_nombre: string;
+  computo: ComputoPermiso;
+  fecha: string; // DD/MM/AAAA
+  hora_inicio: string; // HH:MM:SS
+  hora_fin: string; // HH:MM:SS o ''
+  reg_inicio_uuid: string;
+  reg_fin_uuid: string;
+  motivo: string;
+  justificante: string;
+  estado: EstadoPermiso;
+  origen: OrigenPermiso;
+  aprobado_por: string;
+  creado_utc?: string;
+  actualizado?: string;
+  subido?: boolean;
+  pendienteAccion?: 'INICIAR' | 'FINALIZAR';
+}
+
+export interface PermisoDetalleDia {
+  id: string;
+  concepto_nombre: string;
+  computo: ComputoPermiso;
+  estado: EstadoPermiso;
+  hora_inicio: string;
+  hora_fin: string;
+  duracion_s: number;
+  origen: OrigenPermiso;
+  motivo?: string;
+}
+
 export interface FilaJornada {
   dateKey: string; // YYYY-MM-DD
   fecha: string; // DD/MM/AAAA
@@ -185,6 +239,13 @@ export interface FilaJornada {
   sal_t: string;
   trabajo_s: number;
   pausa_s: number;
+  permiso_efectivo_s: number;
+  permiso_retribuido_s: number;
+  permiso_descontar_s: number;
+  permiso_pendiente_s: number;
+  computable_s: number;
+  permisosResumen: string;
+  permisosDetalle: PermisoDetalleDia[];
   extra_s: number | null;
   incid: string;
   en_curso: boolean;
@@ -196,6 +257,11 @@ export interface ResumenMensual {
   mes: string; // YYYY-MM
   dias: number;
   trabajo_s: number;
+  permiso_efectivo_s: number;
+  permiso_retribuido_s: number;
+  permiso_descontar_s: number;
+  computable_s: number;
+  permisosResumen: string;
   extra_s: number;
   extra_definido: boolean;
   incidencias: number;

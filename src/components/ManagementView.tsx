@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarDays,
   Check,
+  ClipboardCheck,
   Copy,
   Download,
   Eye,
@@ -20,15 +21,19 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  adminEliminarConcepto,
   adminEliminarFestivo,
+  adminGuardarConcepto,
   adminGuardarCorreccion,
   adminGuardarCredencialEmpresa,
   adminGuardarDispositivo,
   adminGuardarEmpleado,
   adminGuardarEmpresa,
   adminGuardarFestivos,
+  adminGuardarPermiso,
   adminGuardarReglas,
   adminProcesarMarcajesAutomaticos,
+  adminResolverPermiso,
   adminRevocarDispositivo,
 } from '../ace/cloud';
 import {
@@ -38,19 +43,32 @@ import {
   generarHashPinAdmin,
   verificarIntegridadSistema,
 } from '../ace/crypto';
-import {cargarEventosEfectivos, claveEmpleado, dateKeyFromDate, separarClaveEmpleado} from '../ace/shifts';
+import {
+  cargarEventosEfectivos,
+  claveEmpleado,
+  dateKeyFromDate,
+  etiquetaComputoPermiso,
+  fmtHm,
+  parseFechaHoraEs,
+  separarClaveEmpleado,
+} from '../ace/shifts';
 import type {
   AdminCredencialResumen,
   AdminSession,
   AuditoriaNube,
   CloudConfig,
+  ComputoPermiso,
+  ConceptoPermisoNube,
   CorreccionV3,
   DispositivoNube,
   Empleado,
   Empresa,
+  EstadoPermiso,
   FestivoNube,
   IdentidadDispositivo,
   IntegridadInforme,
+  OrigenPermiso,
+  PermisoNube,
   ReglaEmpresaNube,
   RegistroV3,
 } from '../ace/types';
@@ -60,6 +78,7 @@ export type GestionSeccion =
   | 'empleados'
   | 'empresas'
   | 'correcciones'
+  | 'permisos'
   | 'festivos'
   | 'dispositivos'
   | 'reglas'
@@ -76,6 +95,8 @@ interface ManagementViewProps {
   dispositivos: DispositivoNube[];
   festivos: FestivoNube[];
   reglas: ReglaEmpresaNube[];
+  conceptosPermiso: ConceptoPermisoNube[];
+  permisos: PermisoNube[];
   adminsConfigurados: AdminCredencialResumen[];
   auditoria: AuditoriaNube[];
   sincronizando: boolean;
@@ -159,6 +180,8 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   dispositivos,
   festivos,
   reglas,
+  conceptosPermiso,
+  permisos,
   adminsConfigurados,
   auditoria,
   sincronizando,
@@ -794,6 +817,249 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     }
   };
 
+  // ---------------- PERMISOS Y CONCEPTOS STATE ----------------
+  const [permFiltroEstado, setPermFiltroEstado] = useState<'TODOS' | EstadoPermiso>('PENDIENTE');
+  const [permReclasificarId, setPermReclasificarId] = useState<string>('');
+  const [permReclasificarConceptoId, setPermReclasificarConceptoId] = useState<string>('');
+  const [permReclasificarJust, setPermReclasificarJust] = useState<string>('');
+
+  const conceptosVisibles = useMemo(() => {
+    const scope = empresaAlcanceEfectiva;
+    return conceptosPermiso
+      .filter((c) => !scope || c.empresa === '__GLOBAL__' || c.empresa === scope)
+      .sort((a, b) => {
+        if (a.empresa !== b.empresa) {
+          if (a.empresa === '__GLOBAL__') return 1;
+          if (b.empresa === '__GLOBAL__') return -1;
+          return a.empresa.localeCompare(b.empresa);
+        }
+        return a.nombre.localeCompare(b.nombre);
+      });
+  }, [conceptosPermiso, empresaAlcanceEfectiva]);
+
+  const conceptosActivosParaPerm = useMemo(
+    () => conceptosVisibles.filter((c) => c.activo),
+    [conceptosVisibles],
+  );
+
+  const [permEmp, setPermEmp] = useState<string>('');
+  const [permConceptoId, setPermConceptoId] = useState<string>('');
+  const [permFecha, setPermFecha] = useState<string>(() => dateKeyFromDate(new Date()));
+  const [permHoraIni, setPermHoraIni] = useState<string>('09:00');
+  const [permHoraFin, setPermHoraFin] = useState<string>('10:00');
+  const [permOrigen, setPermOrigen] = useState<OrigenPermiso>('ADMIN_PREAUTORIZADO');
+  const [permEstadoForm, setPermEstadoForm] = useState<EstadoPermiso>('APROBADO');
+  const [permMotivo, setPermMotivo] = useState<string>('');
+  const [permJustificante, setPermJustificante] = useState<string>('');
+
+  const [concEditId, setConcEditId] = useState<string>('');
+  const [concEmpresa, setConcEmpresa] = useState<string>(
+    session.empresaAlcance || empresasActivas[0]?.codigo || '__GLOBAL__',
+  );
+  const [concCodigo, setConcCodigo] = useState<string>('');
+  const [concNombre, setConcNombre] = useState<string>('');
+  const [concComputo, setConcComputo] = useState<ComputoPermiso>('PERMISO_RETRIBUIDO');
+  const [concReqAprob, setConcReqAprob] = useState<boolean>(true);
+  const [concReqJust, setConcReqJust] = useState<boolean>(false);
+  const [concActivo, setConcActivo] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (!permEmp && empleadosFiltrados.length > 0) {
+      setPermEmp(empleadosFiltrados[0].num_empleado);
+    }
+  }, [permEmp, empleadosFiltrados]);
+
+  useEffect(() => {
+    if (
+      (!permConceptoId || !conceptosActivosParaPerm.some((c) => c.id === permConceptoId)) &&
+      conceptosActivosParaPerm.length > 0
+    ) {
+      setPermConceptoId(conceptosActivosParaPerm[0].id);
+    }
+  }, [permConceptoId, conceptosActivosParaPerm]);
+
+  const permisosFiltrados = useMemo(() => {
+    return permisos
+      .filter((p) => !empresaAlcanceEfectiva || p.empresa === empresaAlcanceEfectiva)
+      .filter((p) => permFiltroEstado === 'TODOS' || p.estado === permFiltroEstado)
+      .slice()
+      .sort((a, b) => {
+        const da = parseFechaHoraEs(a.fecha, a.hora_inicio || '00:00:00')?.getTime() ?? 0;
+        const db = parseFechaHoraEs(b.fecha, b.hora_inicio || '00:00:00')?.getTime() ?? 0;
+        return db - da;
+      });
+  }, [permisos, empresaAlcanceEfectiva, permFiltroEstado]);
+
+  const pendientesPermCount = useMemo(
+    () =>
+      permisos.filter(
+        (p) =>
+          p.estado === 'PENDIENTE' &&
+          (!empresaAlcanceEfectiva || p.empresa === empresaAlcanceEfectiva),
+      ).length,
+    [permisos, empresaAlcanceEfectiva],
+  );
+
+  const limpiarFormConcepto = () => {
+    setConcEditId('');
+    setConcEmpresa(
+      esSuper
+        ? empresaAlcanceEfectiva || '__GLOBAL__'
+        : session.empresaAlcance || empresasActivas[0]?.codigo || '001',
+    );
+    setConcCodigo('');
+    setConcNombre('');
+    setConcComputo('PERMISO_RETRIBUIDO');
+    setConcReqAprob(true);
+    setConcReqJust(false);
+    setConcActivo(true);
+  };
+
+  const cargarConceptoEnForm = (c: ConceptoPermisoNube) => {
+    setConcEditId(c.id);
+    setConcEmpresa(c.empresa);
+    setConcCodigo(c.codigo);
+    setConcNombre(c.nombre);
+    setConcComputo(c.computo);
+    setConcReqAprob(c.requiere_aprobacion);
+    setConcReqJust(c.requiere_justificante);
+    setConcActivo(c.activo);
+  };
+
+  const handleResolverPermiso = async (
+    p: PermisoNube,
+    nuevoEstado: EstadoPermiso,
+    conceptoOverride?: string,
+    justOverride?: string,
+  ) => {
+    setOcupado(true);
+    setAvisoGlobal(null);
+    try {
+      await adminResolverPermiso(cloudCfgAdmin, session, {
+        id: p.id,
+        estado: nuevoEstado,
+        concepto_id: conceptoOverride || null,
+        justificante: justOverride !== undefined ? justOverride : null,
+      });
+      setPermReclasificarId('');
+      await onRefrescarPanel();
+      setAvisoGlobal({
+        tipo: 'ok',
+        texto: `Permiso de ${p.num_empleado} (${p.fecha}) marcado como ${nuevoEstado}.`,
+      });
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: err instanceof Error ? err.message : 'No se pudo actualizar el permiso.',
+      });
+    } finally {
+      setOcupado(false);
+    }
+  };
+
+  const handleGuardarPermisoAdmin = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    setAvisoGlobal(null);
+    const fechaEs = fechaInputAEs(permFecha);
+    if (!permEmp || !permConceptoId || !fechaEs) {
+      setAvisoGlobal({tipo: 'error', texto: 'Selecciona empleado, concepto y fecha válidos.'});
+      return;
+    }
+    const hIni = permHoraIni.length === 5 ? `${permHoraIni}:00` : permHoraIni;
+    const hFin = permHoraFin ? (permHoraFin.length === 5 ? `${permHoraFin}:00` : permHoraFin) : '';
+    const tIni = parseFechaHoraEs(fechaEs, hIni);
+    const tFin = hFin ? parseFechaHoraEs(fechaEs, hFin) : null;
+    if (!tIni || (hFin && (!tFin || tFin <= tIni))) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: 'La hora de fin debe ser posterior a la hora de inicio.',
+      });
+      return;
+    }
+    setOcupado(true);
+    try {
+      await adminGuardarPermiso(cloudCfgAdmin, session, {
+        num_empleado: permEmp,
+        concepto_id: permConceptoId,
+        fecha: fechaEs,
+        hora_inicio: hIni,
+        hora_fin: hFin,
+        motivo: permMotivo.trim(),
+        justificante: permJustificante.trim(),
+        origen: permOrigen,
+        estado: permEstadoForm,
+      });
+      setPermMotivo('');
+      setPermJustificante('');
+      await onRefrescarPanel();
+      setAvisoGlobal({
+        tipo: 'ok',
+        texto: `Permiso guardado para ${permEmp} (${fechaEs} ${hIni.slice(0, 5)}${hFin ? `–${hFin.slice(0, 5)}` : ''}).`,
+      });
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: err instanceof Error ? err.message : 'No se pudo guardar el permiso.',
+      });
+    } finally {
+      setOcupado(false);
+    }
+  };
+
+  const handleGuardarConcepto = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    setAvisoGlobal(null);
+    const cod = concCodigo.trim().toUpperCase().replace(/\s+/g, '_');
+    if (!cod || !concNombre.trim()) {
+      setAvisoGlobal({tipo: 'error', texto: 'Indica código interno y nombre visible del concepto.'});
+      return;
+    }
+    const empTarget = esSuper
+      ? concEmpresa.trim().toUpperCase() || '__GLOBAL__'
+      : session.empresaAlcance || '001';
+    setOcupado(true);
+    try {
+      await adminGuardarConcepto(cloudCfgAdmin, session, {
+        id: concEditId || undefined,
+        empresa: empTarget,
+        codigo: cod,
+        nombre: concNombre.trim(),
+        computo: concComputo,
+        requiere_aprobacion: concReqAprob,
+        requiere_justificante: concReqJust,
+        activo: concActivo,
+      });
+      limpiarFormConcepto();
+      await onRefrescarPanel();
+      setAvisoGlobal({tipo: 'ok', texto: `Concepto "${concNombre.trim()}" guardado en Supabase.`});
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: err instanceof Error ? err.message : 'No se pudo guardar el concepto.',
+      });
+    } finally {
+      setOcupado(false);
+    }
+  };
+
+  const handleEliminarConcepto = async (c: ConceptoPermisoNube) => {
+    setOcupado(true);
+    setAvisoGlobal(null);
+    try {
+      await adminEliminarConcepto(cloudCfgAdmin, session, c.id);
+      if (concEditId === c.id) limpiarFormConcepto();
+      await onRefrescarPanel();
+      setAvisoGlobal({tipo: 'ok', texto: `Concepto "${c.nombre}" eliminado.`});
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: err instanceof Error ? err.message : 'No se pudo eliminar el concepto.',
+      });
+    } finally {
+      setOcupado(false);
+    }
+  };
+
   // ---------------- AUDITORIA / INTEGRIDAD / BACKUP ----------------
   const [informeIntegridad, setInformeIntegridad] = useState<IntegridadInforme | null>(null);
   const [sqlCopiado, setSqlCopiado] = useState(false);
@@ -825,6 +1091,10 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       correcciones: empresaAlcanceEfectiva
         ? correcciones.filter((c) => separarClaveEmpleado(c.num_empleado)[0] === empresaAlcanceEfectiva)
         : correcciones,
+      conceptos_permiso: conceptosVisibles,
+      permisos: empresaAlcanceEfectiva
+        ? permisos.filter((p) => p.empresa === empresaAlcanceEfectiva)
+        : permisos,
       festivos: festivosFiltrados,
       reglas,
       dispositivos: dispositivosFiltrados,
@@ -867,6 +1137,11 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     {id: 'empleados', label: 'Empleados', icon: Users},
     {id: 'empresas', label: esSuper ? 'Empresas' : 'Mi Empresa', icon: Building2},
     {id: 'correcciones', label: 'Correcciones', icon: FileEdit},
+    {
+      id: 'permisos',
+      label: pendientesPermCount > 0 ? `Permisos (${pendientesPermCount})` : 'Permisos',
+      icon: ClipboardCheck,
+    },
     {id: 'festivos', label: 'Festivos', icon: CalendarDays},
     {id: 'dispositivos', label: 'Dispositivos', icon: Smartphone},
     {id: 'reglas', label: 'Marcaje Auto', icon: Bot},
@@ -910,8 +1185,11 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     setDispEmpresa(val);
                     setFestDestino(`__EMPRESA__:${val}`);
                     setEmprAdminTarget(val);
+                    if (!concEditId) setConcEmpresa(val);
                     const encontrada = empresasActivas.find((emp) => emp.codigo === val);
                     if (encontrada) cargarEmpresaEnForm(encontrada);
+                  } else if (!concEditId) {
+                    setConcEmpresa('__GLOBAL__');
                   }
                 }}
                 className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
@@ -1721,7 +1999,585 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
             </>
           )}
 
-          {/* ---------------- 4. FESTIVOS ---------------- */}
+          {/* ---------------- 4. PERMISOS Y CONCEPTOS ---------------- */}
+          {seccion === 'permisos' && (
+            <>
+              {/* 4A. Bandeja de solicitudes y permisos */}
+              <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      Solicitudes y permisos autorizados
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Aprueba, rechaza o reclasifica salidas autorizadas. Los permisos aprobados excluyen el marcaje automático en su franja.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 border border-slate-200 rounded-xl p-1 bg-slate-50 shrink-0">
+                    {(['PENDIENTE', 'TODOS', 'APROBADO', 'RECHAZADO'] as const).map((st) => {
+                      const active = permFiltroEstado === st;
+                      const label =
+                        st === 'PENDIENTE'
+                          ? `Pendientes (${pendientesPermCount})`
+                          : st === 'TODOS'
+                            ? 'Todos'
+                            : st === 'APROBADO'
+                              ? 'Aprobados'
+                              : 'Rechazados';
+                      return (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setPermFiltroEstado(st)}
+                          className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                            active ? 'bg-[#0F3D6E] text-white' : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {permisosFiltrados.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500">
+                    No hay permisos registrados en este filtro.
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-slate-100">
+                    {permisosFiltrados.map((p) => {
+                      const tIni = parseFechaHoraEs(p.fecha, p.hora_inicio || '');
+                      const tFin = p.hora_fin ? parseFechaHoraEs(p.fecha, p.hora_fin) : null;
+                      const durS =
+                        tIni && tFin && tFin > tIni
+                          ? Math.floor((tFin.getTime() - tIni.getTime()) / 1000)
+                          : 0;
+                      const empNombre = empleados[p.num_empleado]?.nombre || '';
+                      const editandoReclasif = permReclasificarId === p.id;
+                      return (
+                        <li key={p.id} className="p-4 text-xs space-y-2.5">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div className="space-y-1 min-w-0">
+                              <p className="font-bold text-slate-900">
+                                <span className="font-mono">{p.num_empleado}</span>
+                                {empNombre ? ` · ${empNombre}` : ''}
+                                <span className="text-slate-400 mx-1.5">·</span>
+                                <span className="font-mono">{p.fecha}</span>{' '}
+                                <span className="font-mono text-slate-700">
+                                  {p.hora_inicio.slice(0, 5)}
+                                  {p.hora_fin ? `–${p.hora_fin.slice(0, 5)}` : ' (en curso)'}
+                                </span>
+                                {durS > 0 && (
+                                  <span className="font-mono text-slate-500 ml-1.5">
+                                    ({fmtHm(durS)})
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-slate-700">
+                                <span className="font-semibold text-[#0F3D6E]">{p.concepto_nombre}</span>
+                                <span className="text-slate-400 mx-1.5">·</span>
+                                <span
+                                  className={
+                                    p.computo === 'TRABAJO_EFECTIVO'
+                                      ? 'font-semibold text-emerald-700'
+                                      : p.computo === 'DESCONTAR'
+                                        ? 'font-semibold text-rose-700'
+                                        : 'font-semibold text-sky-700'
+                                  }
+                                >
+                                  {etiquetaComputoPermiso(p.computo)}
+                                </span>
+                                <span className="text-slate-400 mx-1.5">·</span>
+                                <span
+                                  className={
+                                    p.estado === 'APROBADO'
+                                      ? 'font-bold text-emerald-700'
+                                      : p.estado === 'RECHAZADO'
+                                        ? 'font-bold text-rose-700'
+                                        : 'font-bold text-amber-700'
+                                  }
+                                >
+                                  {p.estado}
+                                </span>
+                                <span className="text-slate-400 mx-1.5">·</span>
+                                <span className="font-mono text-slate-500">{p.origen}</span>
+                              </p>
+                              {(p.motivo || p.justificante) && (
+                                <p className="text-slate-600">
+                                  {p.motivo}
+                                  {p.justificante ? ` · Ref: ${p.justificante}` : ''}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {p.estado !== 'APROBADO' && (
+                                <button
+                                  type="button"
+                                  disabled={ocupado}
+                                  onClick={() => void handleResolverPermiso(p, 'APROBADO')}
+                                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                >
+                                  Aprobar
+                                </button>
+                              )}
+                              {p.estado !== 'RECHAZADO' && (
+                                <button
+                                  type="button"
+                                  disabled={ocupado}
+                                  onClick={() => void handleResolverPermiso(p, 'RECHAZADO')}
+                                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                >
+                                  Rechazar
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (editandoReclasif) {
+                                    setPermReclasificarId('');
+                                  } else {
+                                    setPermReclasificarId(p.id);
+                                    setPermReclasificarConceptoId(
+                                      p.concepto_id ?? conceptosActivosParaPerm[0]?.id ?? '',
+                                    );
+                                    setPermReclasificarJust(p.justificante || '');
+                                  }
+                                }}
+                                className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                              >
+                                {editandoReclasif ? 'Cerrar' : 'Reclasificar'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {editandoReclasif && (
+                            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                              <div className="sm:col-span-5">
+                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                  Cambiar concepto
+                                </label>
+                                <select
+                                  value={permReclasificarConceptoId}
+                                  onChange={(e) => setPermReclasificarConceptoId(e.target.value)}
+                                  className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                                >
+                                  {conceptosVisibles.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.nombre} ({etiquetaComputoPermiso(c.computo)})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="sm:col-span-4">
+                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                  Justificante / nota admin
+                                </label>
+                                <input
+                                  type="text"
+                                  value={permReclasificarJust}
+                                  onChange={(e) => setPermReclasificarJust(e.target.value)}
+                                  placeholder="Ref. o motivo"
+                                  className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                                />
+                              </div>
+                              <div className="sm:col-span-3 flex gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={ocupado}
+                                  onClick={() =>
+                                    void handleResolverPermiso(
+                                      p,
+                                      'APROBADO',
+                                      permReclasificarConceptoId,
+                                      permReclasificarJust.trim(),
+                                    )
+                                  }
+                                  className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0F3D6E] text-white font-semibold hover:bg-[#0B2E54] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                >
+                                  Guardar y aprobar
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+
+              {/* 4B. Preautorizar permiso o clasificar intervalo */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-5">
+                <h2 className="text-base font-bold text-slate-900 pb-4 border-b border-slate-100">
+                  Preautorizar salida o registrar permiso directamente
+                </h2>
+                <form onSubmit={handleGuardarPermisoAdmin} className="mt-4 grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-5">
+                    <label htmlFor="p-emp" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Empleado
+                    </label>
+                    <select
+                      id="p-emp"
+                      value={permEmp}
+                      onChange={(e) => setPermEmp(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    >
+                      {empleadosFiltrados.map((e) => (
+                        <option key={e.num_empleado} value={e.num_empleado}>
+                          {e.num_empleado} - {e.nombre}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label htmlFor="p-conc" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Concepto
+                    </label>
+                    <select
+                      id="p-conc"
+                      value={permConceptoId}
+                      onChange={(e) => setPermConceptoId(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    >
+                      {conceptosActivosParaPerm.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.nombre} · {etiquetaComputoPermiso(c.computo)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label htmlFor="p-fecha" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Fecha
+                    </label>
+                    <input
+                      id="p-fecha"
+                      type="date"
+                      value={permFecha}
+                      onChange={(e) => setPermFecha(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label htmlFor="p-hini" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Desde
+                    </label>
+                    <input
+                      id="p-hini"
+                      type="time"
+                      value={permHoraIni}
+                      onChange={(e) => setPermHoraIni(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label htmlFor="p-hfin" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Hasta
+                    </label>
+                    <input
+                      id="p-hfin"
+                      type="time"
+                      value={permHoraFin}
+                      onChange={(e) => setPermHoraFin(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label htmlFor="p-orig" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Tipo de registro
+                    </label>
+                    <select
+                      id="p-orig"
+                      value={permOrigen}
+                      onChange={(e) => setPermOrigen(e.target.value as OrigenPermiso)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    >
+                      <option value="ADMIN_PREAUTORIZADO">Preautorizado (franja futura)</option>
+                      <option value="ADMIN_CLASIFICADO">Clasificación de intervalo</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label htmlFor="p-est" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Estado inicial
+                    </label>
+                    <select
+                      id="p-est"
+                      value={permEstadoForm}
+                      onChange={(e) => setPermEstadoForm(e.target.value as EstadoPermiso)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    >
+                      <option value="APROBADO">APROBADO</option>
+                      <option value="PENDIENTE">PENDIENTE</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label htmlFor="p-mot" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Motivo (opcional)
+                    </label>
+                    <input
+                      id="p-mot"
+                      type="text"
+                      value={permMotivo}
+                      onChange={(e) => setPermMotivo(e.target.value)}
+                      placeholder="Ej. Reducción lactancia / gestión banco"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label htmlFor="p-just" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Justificante / ref (opcional)
+                    </label>
+                    <input
+                      id="p-just"
+                      type="text"
+                      value={permJustificante}
+                      onChange={(e) => setPermJustificante(e.target.value)}
+                      placeholder="Email / parte / autorización"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3 flex items-end">
+                    <button
+                      type="submit"
+                      disabled={ocupado || conceptosActivosParaPerm.length === 0 || empleadosFiltrados.length === 0}
+                      className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#0F3D6E] text-white text-xs font-semibold hover:bg-[#0B2E54] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      Guardar permiso
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {/* 4C. Catálogo de conceptos de permiso */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
+                <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      {concEditId ? `Editar concepto (${concCodigo})` : 'Catálogo de conceptos de permiso'}
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Define qué conceptos pueden elegir los trabajadores y si computan como trabajo efectivo, permiso retribuido o a descontar.
+                    </p>
+                  </div>
+                  {concEditId && (
+                    <button
+                      type="button"
+                      onClick={limpiarFormConcepto}
+                      className="min-h-[38px] inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Nuevo</span>
+                    </button>
+                  )}
+                </div>
+
+                <form onSubmit={handleGuardarConcepto} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                  {esSuper && (
+                    <div className="sm:col-span-3">
+                      <label htmlFor="cc-emp" className="block text-xs font-semibold text-slate-700 mb-1">
+                        Ámbito
+                      </label>
+                      <select
+                        id="cc-emp"
+                        value={concEmpresa}
+                        disabled={Boolean(concEditId)}
+                        onChange={(e) => setConcEmpresa(e.target.value)}
+                        className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm disabled:bg-slate-100"
+                      >
+                        <option value="__GLOBAL__">__GLOBAL__ (Todas)</option>
+                        {empresasActivas.map((e) => (
+                          <option key={e.codigo} value={e.codigo}>
+                            {e.codigo} - {e.nombre}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className={esSuper ? 'sm:col-span-3' : 'sm:col-span-3'}>
+                    <label htmlFor="cc-cod" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Código interno
+                    </label>
+                    <input
+                      id="cc-cod"
+                      type="text"
+                      value={concCodigo}
+                      onChange={(e) => setConcCodigo(e.target.value)}
+                      placeholder="GESTION_BANCO"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm uppercase"
+                    />
+                  </div>
+
+                  <div className={esSuper ? 'sm:col-span-3' : 'sm:col-span-5'}>
+                    <label htmlFor="cc-nom" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Nombre visible
+                    </label>
+                    <input
+                      id="cc-nom"
+                      type="text"
+                      value={concNombre}
+                      onChange={(e) => setConcNombre(e.target.value)}
+                      placeholder="Ej. Visita médico especialista"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+
+                  <div className={esSuper ? 'sm:col-span-3' : 'sm:col-span-4'}>
+                    <label htmlFor="cc-comp" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Cómputo en jornada
+                    </label>
+                    <select
+                      id="cc-comp"
+                      value={concComputo}
+                      onChange={(e) => setConcComputo(e.target.value as ComputoPermiso)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    >
+                      <option value="TRABAJO_EFECTIVO">Trabajo efectivo (100% trabajado)</option>
+                      <option value="PERMISO_RETRIBUIDO">Permiso retribuido (computa)</option>
+                      <option value="DESCONTAR">A descontar (no retribuido)</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-9 flex flex-wrap gap-5 text-xs text-slate-700 pt-1">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={concReqAprob}
+                        onChange={(e) => setConcReqAprob(e.target.checked)}
+                        className="w-4 h-4 accent-[#0F3D6E]"
+                      />
+                      <span>Requiere aprobación previa/posterior</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={concReqJust}
+                        onChange={(e) => setConcReqJust(e.target.checked)}
+                        className="w-4 h-4 accent-[#0F3D6E]"
+                      />
+                      <span>Exigir motivo/justificante al fichar</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={concActivo}
+                        onChange={(e) => setConcActivo(e.target.checked)}
+                        className="w-4 h-4 accent-[#0F3D6E]"
+                      />
+                      <span>Concepto activo</span>
+                    </label>
+                  </div>
+
+                  <div className="sm:col-span-3 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={ocupado}
+                      className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#0F3D6E] text-white text-xs font-semibold hover:bg-[#0B2E54] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {concEditId ? 'Actualizar concepto' : 'Añadir concepto'}
+                    </button>
+                  </div>
+                </form>
+
+                {conceptosVisibles.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-4 text-center">
+                    No hay conceptos configurados todavía.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto border-t border-slate-100 pt-3">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 font-semibold text-slate-600">
+                          <th className="py-2.5 px-3">Ámbito</th>
+                          <th className="py-2.5 px-3">Código</th>
+                          <th className="py-2.5 px-3">Concepto</th>
+                          <th className="py-2.5 px-3">Cómputo</th>
+                          <th className="py-2.5 px-3">Reglas</th>
+                          <th className="py-2.5 px-3 text-right">Acciones</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {conceptosVisibles.map((c) => {
+                          const esGlobal = c.empresa === '__GLOBAL__';
+                          const puedeModificar = esSuper || !esGlobal;
+                          return (
+                            <tr key={c.id} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
+                                {esGlobal ? 'Global' : `Emp. ${c.empresa}`}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
+                                {c.codigo}
+                              </td>
+                              <td className="py-2.5 px-3 font-semibold text-slate-900">
+                                {c.nombre}
+                                {!c.activo && (
+                                  <span className="ml-1.5 text-slate-400 font-normal">(Inactivo)</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <span
+                                  className={
+                                    c.computo === 'TRABAJO_EFECTIVO'
+                                      ? 'font-semibold text-emerald-700'
+                                      : c.computo === 'DESCONTAR'
+                                        ? 'font-semibold text-rose-700'
+                                        : 'font-semibold text-sky-700'
+                                  }
+                                >
+                                  {etiquetaComputoPermiso(c.computo)}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-600">
+                                {c.requiere_aprobacion ? 'Con aprobación' : 'Autoaprobado'}
+                                {c.requiere_justificante ? ' · Justif. obligatorio' : ''}
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                {puedeModificar ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => cargarConceptoEnForm(c)}
+                                      className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+                                    >
+                                      Editar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={ocupado}
+                                      onClick={() => void handleEliminarConcepto(c)}
+                                      aria-label={`Eliminar concepto ${c.nombre}`}
+                                      className="min-h-[32px] px-2 py-1 rounded-lg border border-slate-200 text-rose-700 hover:bg-rose-50 cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-400">Solo lectura</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* ---------------- 5. FESTIVOS ---------------- */}
           {seccion === 'festivos' && (
             <>
               <section className="bg-white rounded-2xl border border-slate-200 p-5">

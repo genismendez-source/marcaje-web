@@ -6,6 +6,7 @@ import {
   descargarEventosLegados,
   descargarEventosV3,
   descubrirDesdeGithub,
+  listarConceptosYPermisosNube,
   listarDispositivosV3,
   listarEmpleadosNube,
   listarEmpresasNube,
@@ -13,13 +14,15 @@ import {
   normalizarCorreccionRemota,
   normalizarRegistroRemoto,
   nubeConfigurada,
+  registrarPermisoEmpleadoNube,
   subirEventosRegistrosV3,
 } from './ace/cloud';
 import {crearRegistroFirmadoV3, formatIsoUtcSeconds} from './ace/crypto';
-import {estadoEmpleado} from './ace/shifts';
+import {estadoEmpleado, separarClaveEmpleado} from './ace/shifts';
 import {
   cargarAprobados,
   cargarCloudConfig,
+  cargarConceptosPermiso,
   cargarCorrecciones,
   cargarDispositivos,
   cargarEmpleados,
@@ -27,21 +30,25 @@ import {
   cargarFestivos,
   cargarModoEmpleado,
   cargarOCrearIdentidad,
+  cargarPermisos,
   cargarRegistros,
   cargarReglasEmpresa,
   cargarSyncCursors,
   guardarAprobados,
   guardarCloudConfig,
+  guardarConceptosPermiso,
   guardarCorrecciones,
   guardarDispositivos,
   guardarEmpleados,
   guardarEmpresas,
   guardarFestivos,
   guardarModoEmpleado,
+  guardarPermisos,
   guardarRegistros,
   guardarReglasEmpresa,
   guardarSyncCursors,
   mergeCorrecciones,
+  mergePermisos,
   mergeRegistros,
 } from './ace/storage';
 import {
@@ -51,12 +58,14 @@ import {
   type AdminSession,
   type AuditoriaNube,
   type CloudConfig,
+  type ConceptoPermisoNube,
   type CorreccionV3,
   type DispositivoNube,
   type Empleado,
   type Empresa,
   type FestivoNube,
   type ModoEmpleadoConfig,
+  type PermisoNube,
   type RegistroV3,
   type ReglaEmpresaNube,
   type SyncCursors,
@@ -100,6 +109,10 @@ export default function App() {
   const [aprobados, setAprobados] = useState<string[]>(() => cargarAprobados());
   const [festivos, setFestivos] = useState<FestivoNube[]>(() => cargarFestivos());
   const [reglasEmpresa, setReglasEmpresa] = useState<ReglaEmpresaNube[]>(() => cargarReglasEmpresa());
+  const [conceptosPermiso, setConceptosPermiso] = useState<ConceptoPermisoNube[]>(() =>
+    cargarConceptosPermiso(),
+  );
+  const [permisos, setPermisos] = useState<PermisoNube[]>(() => cargarPermisos());
   const [adminsConfigurados, setAdminsConfigurados] = useState<AdminCredencialResumen[]>([]);
   const [auditoria, setAuditoria] = useState<AuditoriaNube[]>([]);
   const [cursors, setCursors] = useState<SyncCursors>(() => cargarSyncCursors());
@@ -114,11 +127,13 @@ export default function App() {
   const cloudCfgRef = useRef(cloudCfg);
   const registrosRef = useRef(registros);
   const correccionesRef = useRef(correcciones);
+  const permisosRef = useRef(permisos);
   const cursorsRef = useRef(cursors);
 
   cloudCfgRef.current = cloudCfg;
   registrosRef.current = registros;
   correccionesRef.current = correcciones;
+  permisosRef.current = permisos;
   cursorsRef.current = cursors;
 
   const esClaveJefe = cloudCfg.claveId.trim().toUpperCase() === '__JEFE__';
@@ -207,13 +222,19 @@ export default function App() {
           desdeIdRegistros: 0,
           desdeIdCorrecciones: 0,
         };
+        const soloPermisosPendientes = permisosRef.current.filter((p) => !p.subido);
         registrosRef.current = soloPendientesLocales;
         correccionesRef.current = [];
+        permisosRef.current = soloPermisosPendientes;
         cursorsRef.current = resetCursors;
         setRegistros(soloPendientesLocales);
         guardarRegistros(soloPendientesLocales);
         setCorrecciones([]);
         guardarCorrecciones([]);
+        setConceptosPermiso([]);
+        guardarConceptosPermiso([]);
+        setPermisos(soloPermisosPendientes);
+        guardarPermisos(soloPermisosPendientes);
         setEmpleados({});
         guardarEmpleados({});
         setEmpresas([]);
@@ -264,6 +285,12 @@ export default function App() {
         guardarFestivos(panel.festivos);
         setReglasEmpresa(panel.reglas);
         guardarReglasEmpresa(panel.reglas);
+        setConceptosPermiso(panel.conceptos_permiso);
+        guardarConceptosPermiso(panel.conceptos_permiso);
+        const mergedPermsPanel = mergePermisos(permisosRef.current, panel.permisos);
+        permisosRef.current = mergedPermsPanel;
+        setPermisos(mergedPermsPanel);
+        guardarPermisos(mergedPermsPanel);
         setAdminsConfigurados(panel.admins_configurados);
         setAuditoria(panel.auditoria);
 
@@ -436,7 +463,7 @@ export default function App() {
           .filter((e) => !e.eliminada)
           .map((e) => e.codigo);
 
-        const [descReg, descCor, legReg, legCor, dispInfo, v4Info] = await Promise.all([
+        const [descReg, descCor, legReg, legCor, dispInfo, v4Info, permInfo] = await Promise.all([
           descargarEventosV3(activeCfg, 'registros', desdeReg).catch(() => ({
             filas: [] as Array<Record<string, unknown>>,
             nuevoDesdeId: desdeReg,
@@ -456,6 +483,7 @@ export default function App() {
             aprobados: cargarAprobados(),
           })),
           listarReglasYFestivosNube(activeCfg).catch(() => null),
+          listarConceptosYPermisosNube(activeCfg).catch(() => null),
         ]);
 
         if (v4Info) {
@@ -473,6 +501,34 @@ export default function App() {
             setCloudCfg(cfgConRegla);
             guardarCloudConfig(cfgConRegla);
           }
+        }
+
+        // Subir permisos pendientes iniciados/finalizados offline antes de mezclar con nube
+        let workingPerms = [...permisosRef.current];
+        if (!soloLecturaSubida && permInfo) {
+          const pendientesPerm = workingPerms.filter((p) => p.pendienteAccion || p.subido === false);
+          for (const pp of pendientesPerm) {
+            try {
+              const canonico = await registrarPermisoEmpleadoNube(activeCfg, pp);
+              if (canonico) {
+                workingPerms = workingPerms.map((item) =>
+                  item.id === pp.id || (pp.reg_inicio_uuid && item.reg_inicio_uuid === pp.reg_inicio_uuid)
+                    ? canonico
+                    : item,
+                );
+              }
+            } catch {
+              // Se mantiene en cola local para próximo reintento
+            }
+          }
+        }
+        if (permInfo) {
+          setConceptosPermiso(permInfo.conceptos_permiso);
+          guardarConceptosPermiso(permInfo.conceptos_permiso);
+          const mergedPerms = mergePermisos(workingPerms, permInfo.permisos);
+          permisosRef.current = mergedPerms;
+          setPermisos(mergedPerms);
+          guardarPermisos(mergedPerms);
         }
 
         const regRemotosV3 = descReg.filas
@@ -584,6 +640,12 @@ export default function App() {
         setFestivos(cargarFestivos());
       } else if (e.key === 'ace_movil_reglas_v4') {
         setReglasEmpresa(cargarReglasEmpresa());
+      } else if (e.key === 'ace_movil_conceptos_permiso_v4') {
+        setConceptosPermiso(cargarConceptosPermiso());
+      } else if (e.key === 'ace_movil_permisos_v4') {
+        const next = cargarPermisos();
+        permisosRef.current = next;
+        setPermisos(next);
       } else if (e.key === 'ace_movil_modo_empleado_v1') {
         setModoEmpleado(cargarModoEmpleado());
       }
@@ -606,6 +668,11 @@ export default function App() {
     (
       empKey: string,
       tipo: TipoRegistro,
+      permisoOpciones?: {
+        concepto: ConceptoPermisoNube;
+        motivo: string;
+        justificante: string;
+      },
     ): {ok: true; registro: RegistroV3} | {ok: false; error: string} => {
       if (esModoJefe) {
         return {ok: false, error: 'El modo __JEFE__ es de solo lectura.'};
@@ -621,12 +688,26 @@ export default function App() {
         return {ok: false, error: 'El empleado figura dado de baja.'};
       }
 
+      if (permisoOpciones) {
+        if (
+          permisoOpciones.concepto.requiere_justificante &&
+          !permisoOpciones.justificante.trim() &&
+          !permisoOpciones.motivo.trim()
+        ) {
+          return {
+            ok: false,
+            error: `El concepto «${permisoOpciones.concepto.nombre}» requiere indicar motivo o referencia de justificante.`,
+          };
+        }
+      }
+
       const ahora = new Date();
-      const {estado, pausaCompletada} = estadoEmpleado(
+      const {estado, ultimo, pausaCompletada, permisoActivo} = estadoEmpleado(
         registrosRef.current,
         correccionesRef.current,
         empKey,
         ahora.getTime(),
+        permisosRef.current,
       );
 
       if (estado === 'CADUCADA') {
@@ -642,7 +723,7 @@ export default function App() {
           error: `Operación no permitida: estás en estado ${estado} y no puedes registrar ${tipo}.`,
         };
       }
-      if (tipo === 'INICIO PAUSA' && pausaCompletada) {
+      if (tipo === 'INICIO PAUSA' && pausaCompletada && !permisoOpciones) {
         return {
           ok: false,
           error: 'Ya has completado la pausa permitida en esta jornada.',
@@ -670,6 +751,15 @@ export default function App() {
       if (emp.horario_tarde) partesHorario.push(`T: ${emp.horario_tarde}`);
       const horarioCompleto = partesHorario.length > 0 ? partesHorario.join(' | ') : 'Sin horario';
 
+      const cerrandoPermiso =
+        tipo === 'FIN PAUSA' && (Boolean(permisoActivo) || ultimo?.origen === 'PERMISO_SALIDA');
+
+      const origenRegistro = permisoOpciones
+        ? 'PERMISO_SALIDA'
+        : cerrandoPermiso
+          ? 'PERMISO_REGRESO'
+          : 'FICHAJE_MOVIL';
+
       const nuevo = crearRegistroFirmadoV3({
         identidad,
         seqAnterior: ultimoPropio?.seq ?? 0,
@@ -681,13 +771,59 @@ export default function App() {
         horario: horarioCompleto,
         tipo,
         ahora,
-        origen: 'FICHAJE_MOVIL',
+        origen: origenRegistro,
       });
 
       const actualizados = [...registrosRef.current, nuevo];
       registrosRef.current = actualizados;
       setRegistros(actualizados);
       guardarRegistros(actualizados);
+
+      if (permisoOpciones && tipo === 'INICIO PAUSA') {
+        const [empCod] = separarClaveEmpleado(empKey);
+        const nuevoPermiso: PermisoNube = {
+          id: crypto.randomUUID(),
+          empresa: empCod,
+          num_empleado: empKey,
+          concepto_id: permisoOpciones.concepto.id,
+          concepto_codigo: permisoOpciones.concepto.codigo,
+          concepto_nombre: permisoOpciones.concepto.nombre,
+          computo: permisoOpciones.concepto.computo,
+          fecha: nuevo.fecha,
+          hora_inicio: nuevo.hora,
+          hora_fin: '',
+          reg_inicio_uuid: nuevo.evento_uuid,
+          reg_fin_uuid: '',
+          motivo: permisoOpciones.motivo.trim(),
+          justificante: permisoOpciones.justificante.trim(),
+          estado: permisoOpciones.concepto.requiere_aprobacion ? 'PENDIENTE' : 'APROBADO',
+          origen: 'EMPLEADO',
+          aprobado_por: permisoOpciones.concepto.requiere_aprobacion ? '' : 'AUTO (concepto)',
+          subido: false,
+          pendienteAccion: 'INICIAR',
+        };
+        const permsAct = [nuevoPermiso, ...permisosRef.current];
+        permisosRef.current = permsAct;
+        setPermisos(permsAct);
+        guardarPermisos(permsAct);
+      } else if (cerrandoPermiso && permisoActivo) {
+        const permsAct = permisosRef.current.map((p) =>
+          p.id === permisoActivo.id
+            ? {
+                ...p,
+                hora_fin: nuevo.hora,
+                reg_fin_uuid: nuevo.evento_uuid,
+                subido: false,
+                pendienteAccion: (p.pendienteAccion === 'INICIAR' ? 'INICIAR' : 'FINALIZAR') as
+                  | 'INICIAR'
+                  | 'FINALIZAR',
+              }
+            : p,
+        );
+        permisosRef.current = permsAct;
+        setPermisos(permsAct);
+        guardarPermisos(permsAct);
+      }
 
       if (isOnline && cloudCfg.claveId.trim() && cloudCfg.secreto.trim()) {
         void sincronizarNube();
@@ -835,6 +971,8 @@ export default function App() {
             empleados={empleados}
             registros={registros}
             correcciones={correcciones}
+            conceptosPermiso={conceptosPermiso}
+            permisos={permisos}
             esModoJefe={esModoJefe}
             esClaveJefe={esClaveJefe}
             bloqueadoParaEmpleado={bloqueadoParaEmpleado}
@@ -858,6 +996,7 @@ export default function App() {
             empleados={empleados}
             registros={registros}
             correcciones={correcciones}
+            permisos={permisos}
             esModoJefe={esModoJefe}
             esClaveJefe={esClaveJefe}
             empleadoFijo={empleadoFijoActivo}
@@ -890,6 +1029,8 @@ export default function App() {
             dispositivos={dispositivos}
             festivos={festivos}
             reglas={reglasEmpresa}
+            conceptosPermiso={conceptosPermiso}
+            permisos={permisos}
             adminsConfigurados={adminsConfigurados}
             auditoria={auditoria}
             sincronizando={sincronizando}

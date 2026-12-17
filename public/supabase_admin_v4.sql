@@ -49,10 +49,49 @@ CREATE TABLE IF NOT EXISTS public._ace_auditoria (
   detalle TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS public._ace_conceptos_permiso (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  empresa TEXT NOT NULL DEFAULT '__GLOBAL__',
+  codigo TEXT NOT NULL,
+  nombre TEXT NOT NULL,
+  computo TEXT NOT NULL CHECK (computo IN ('TRABAJO_EFECTIVO', 'PERMISO_RETRIBUIDO', 'DESCONTAR')),
+  requiere_aprobacion BOOLEAN NOT NULL DEFAULT true,
+  requiere_justificante BOOLEAN NOT NULL DEFAULT false,
+  activo BOOLEAN NOT NULL DEFAULT true,
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (empresa, codigo)
+);
+
+CREATE TABLE IF NOT EXISTS public._ace_permisos (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  empresa TEXT NOT NULL,
+  num_empleado TEXT NOT NULL,
+  concepto_id UUID REFERENCES public._ace_conceptos_permiso(id) ON DELETE SET NULL,
+  concepto_codigo TEXT NOT NULL DEFAULT '',
+  concepto_nombre TEXT NOT NULL,
+  computo TEXT NOT NULL CHECK (computo IN ('TRABAJO_EFECTIVO', 'PERMISO_RETRIBUIDO', 'DESCONTAR')),
+  fecha TEXT NOT NULL,
+  hora_inicio TEXT NOT NULL,
+  hora_fin TEXT NOT NULL DEFAULT '',
+  reg_inicio_uuid TEXT NOT NULL DEFAULT '',
+  reg_fin_uuid TEXT NOT NULL DEFAULT '',
+  motivo TEXT NOT NULL DEFAULT '',
+  justificante TEXT NOT NULL DEFAULT '',
+  estado TEXT NOT NULL DEFAULT 'PENDIENTE' CHECK (estado IN ('PENDIENTE', 'APROBADO', 'RECHAZADO')),
+  origen TEXT NOT NULL DEFAULT 'EMPLEADO' CHECK (origen IN ('EMPLEADO', 'ADMIN_PREAUTORIZADO', 'ADMIN_CLASIFICADO')),
+  aprobado_por TEXT NOT NULL DEFAULT '',
+  creado_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ix_ace_permisos_emp_fecha ON public._ace_permisos (empresa, num_empleado, fecha);
+
 ALTER TABLE public._ace_admin_credenciales ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_festivos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_reglas_empresa ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_auditoria ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public._ace_conceptos_permiso ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public._ace_permisos ENABLE ROW LEVEL SECURITY;
 
 -- Asegurar columnas modernas en empresas y empleados si hubiera un esquema previo
 ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS activa BOOLEAN NOT NULL DEFAULT true;
@@ -139,6 +178,16 @@ ON CONFLICT (rol) DO NOTHING;
 INSERT INTO public._ace_reglas_empresa (empresa)
 VALUES ('__GLOBAL__')
 ON CONFLICT (empresa) DO NOTHING;
+
+-- Catálogo inicial global de conceptos de permiso y salidas autorizadas
+INSERT INTO public._ace_conceptos_permiso (empresa, codigo, nombre, computo, requiere_aprobacion, requiere_justificante, activo)
+VALUES
+  ('__GLOBAL__', 'GESTION_EMPRESA', 'Gestión de empresa / Servicio exterior', 'TRABAJO_EFECTIVO', false, false, true),
+  ('__GLOBAL__', 'LACTANCIA', 'Permiso de lactancia', 'PERMISO_RETRIBUIDO', true, false, true),
+  ('__GLOBAL__', 'HORAS_SINDICALES', 'Horas sindicales', 'PERMISO_RETRIBUIDO', true, true, true),
+  ('__GLOBAL__', 'VISITA_MEDICA', 'Visita médica / Consulta', 'PERMISO_RETRIBUIDO', true, true, true),
+  ('__GLOBAL__', 'ASUNTOS_PROPIOS', 'Asuntos propios (no retribuido)', 'DESCONTAR', true, false, true)
+ON CONFLICT (empresa, codigo) DO NOTHING;
 
 -- 3. Funciones internas de validación segura
 CREATE OR REPLACE FUNCTION public._ace_validar_empresa_nube(
@@ -456,6 +505,20 @@ BEGIN
       SELECT jsonb_agg(to_jsonb(r) ORDER BY r.empresa)
       FROM public._ace_reglas_empresa r
       WHERE (v_emp IS NULL OR r.empresa IN (v_emp, '__GLOBAL__'))
+    ), '[]'::jsonb),
+    'conceptos_permiso', COALESCE((
+      SELECT jsonb_agg(to_jsonb(cp) ORDER BY cp.empresa, cp.nombre)
+      FROM public._ace_conceptos_permiso cp
+      WHERE (v_emp IS NULL OR cp.empresa IN (v_emp, '__GLOBAL__'))
+    ), '[]'::jsonb),
+    'permisos', COALESCE((
+      SELECT jsonb_agg(t) FROM (
+        SELECT p.*
+        FROM public._ace_permisos p
+        WHERE (v_emp IS NULL OR p.empresa = v_emp)
+        ORDER BY p.creado_utc DESC
+        LIMIT 500
+      ) t
     ), '[]'::jsonb),
     'admins_configurados', COALESCE((
       SELECT jsonb_agg(jsonb_build_object('rol', c.rol, 'nombre_etiqueta', c.nombre_etiqueta, 'actualizado', c.actualizado) ORDER BY c.rol)
@@ -1202,21 +1265,41 @@ BEGIN
           ELSE 'FUERA'
         END;
 
-        -- 1) SALIDA automática si quedó abierta dentro de esta franja
+        -- 1) SALIDA automática si quedó abierta dentro de esta franja (salvo permiso aprobado sobre esa salida)
         IF v_ahora_local >= (v_sal_dt + v_tol)
            AND v_estado IN ('DENTRO', 'PAUSA')
            AND v_ultimo_dt IS NOT NULL
            AND v_ultimo_dt BETWEEN (v_ent_dt - interval '120 minutes') AND v_sal_dt THEN
 
           SELECT EXISTS(
-            SELECT 1 FROM public.correcciones
-            WHERE num_empleado = v_emp.num_empleado
-              AND autor = 'SISTEMA (marcaje automático)'
-              AND accion = 'ALTA'
-              AND tipo_registro = 'SALIDA'
-              AND fecha = to_char(v_sal_dt, 'DD/MM/YYYY')
-              AND hora = to_char(v_sal_dt, 'HH24:MI:SS')
+            SELECT 1 FROM public._ace_permisos p
+            WHERE p.num_empleado = v_emp.num_empleado
+              AND p.estado = 'APROBADO'
+              AND p.fecha = to_char(v_sal_dt, 'DD/MM/YYYY')
+              AND p.hora_inicio ~ '^\d{2}:\d{2}(:\d{2})?$'
+              AND (
+                v_sal_dt::TIME >= (p.hora_inicio::TIME - interval '10 minutes')
+                AND (
+                  btrim(COALESCE(p.hora_fin, '')) = ''
+                  OR (
+                    p.hora_fin ~ '^\d{2}:\d{2}(:\d{2})?$'
+                    AND v_sal_dt::TIME <= (p.hora_fin::TIME + interval '10 minutes')
+                  )
+                )
+              )
           ) INTO v_ya;
+
+          IF NOT v_ya THEN
+            SELECT EXISTS(
+              SELECT 1 FROM public.correcciones
+              WHERE num_empleado = v_emp.num_empleado
+                AND autor = 'SISTEMA (marcaje automático)'
+                AND accion = 'ALTA'
+                AND tipo_registro = 'SALIDA'
+                AND fecha = to_char(v_sal_dt, 'DD/MM/YYYY')
+                AND hora = to_char(v_sal_dt, 'HH24:MI:SS')
+            ) INTO v_ya;
+          END IF;
 
           IF NOT v_ya THEN
             v_uuid := gen_random_uuid()::text;
@@ -1247,7 +1330,7 @@ BEGIN
           END IF;
         END IF;
 
-        -- 2) ENTRADA automática si no fichó, no es festivo, dentro de la ventana de retraso máximo (4 h)
+        -- 2) ENTRADA automática si no fichó, no es festivo ni permiso aprobado, dentro de ventana (4 h)
         IF NOT v_solo_salida
            AND NOT v_es_festivo
            AND v_estado = 'FUERA'
@@ -1257,8 +1340,27 @@ BEGIN
            AND (v_ultimo_dt IS NULL OR v_ultimo_dt <= v_ent_dt) THEN
 
           SELECT EXISTS(
-            SELECT 1 FROM public.registros r
-            WHERE r.num_empleado = v_emp.num_empleado AND r.tipo_registro = 'ENTRADA'
+            SELECT 1 FROM public._ace_permisos p
+            WHERE p.num_empleado = v_emp.num_empleado
+              AND p.estado = 'APROBADO'
+              AND p.fecha = to_char(v_ent_dt, 'DD/MM/YYYY')
+              AND p.hora_inicio ~ '^\d{2}:\d{2}(:\d{2})?$'
+              AND (
+                v_ent_dt::TIME >= (p.hora_inicio::TIME - interval '10 minutes')
+                AND (
+                  btrim(COALESCE(p.hora_fin, '')) = ''
+                  OR (
+                    p.hora_fin ~ '^\d{2}:\d{2}(:\d{2})?$'
+                    AND v_ent_dt::TIME <= (p.hora_fin::TIME + interval '10 minutes')
+                  )
+                )
+              )
+          ) INTO v_tiene_entrada;
+
+          IF NOT v_tiene_entrada THEN
+            SELECT EXISTS(
+              SELECT 1 FROM public.registros r
+              WHERE r.num_empleado = v_emp.num_empleado AND r.tipo_registro = 'ENTRADA'
               AND (
                 CASE
                   WHEN NULLIF(r.timestamp_utc, '') IS NOT NULL THEN r.timestamp_utc::TIMESTAMPTZ
@@ -1279,6 +1381,7 @@ BEGIN
                 END
               ) AT TIME ZONE v_tz >= (v_ent_dt - interval '120 minutes')
           ) INTO v_tiene_entrada;
+          END IF;
 
           SELECT EXISTS(
             SELECT 1 FROM public.correcciones
@@ -1365,6 +1468,591 @@ BEGIN
 END;
 $$;
 
+-- 8. Conceptos de permiso y salidas autorizadas (v4.1)
+CREATE OR REPLACE FUNCTION public.ace_listar_conceptos_y_permisos(
+  p_clave_id TEXT,
+  p_secreto TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_es_global BOOLEAN := (v_cid IN ('__JEFE__', '__SUPER__'));
+BEGIN
+  IF v_cid = '__SUPER__' THEN
+    PERFORM 1 FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_secreto);
+  ELSE
+    PERFORM public._ace_validar_empresa_nube(v_cid, btrim(COALESCE(p_secreto, '')));
+  END IF;
+
+  RETURN jsonb_build_object(
+    'conceptos_permiso', COALESCE((
+      SELECT jsonb_agg(to_jsonb(cp) ORDER BY cp.empresa, cp.nombre)
+      FROM public._ace_conceptos_permiso cp
+      WHERE v_es_global OR cp.empresa IN (v_cid, '__GLOBAL__')
+    ), '[]'::jsonb),
+    'permisos', COALESCE((
+      SELECT jsonb_agg(t) FROM (
+        SELECT p.*
+        FROM public._ace_permisos p
+        WHERE v_es_global OR p.empresa = v_cid
+        ORDER BY p.creado_utc DESC
+        LIMIT 800
+      ) t
+    ), '[]'::jsonb)
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_registrar_permiso_empleado(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_payload JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_sec TEXT := btrim(COALESCE(p_secreto, ''));
+  v_accion TEXT := upper(btrim(COALESCE(p_payload->>'accion', 'INICIAR')));
+  v_num TEXT := btrim(COALESCE(p_payload->>'num_empleado', ''));
+  v_emp_cod TEXT := upper(split_part(v_num, '.', 1));
+  v_fecha TEXT := btrim(COALESCE(p_payload->>'fecha', ''));
+  v_hora_ini TEXT := btrim(COALESCE(p_payload->>'hora_inicio', ''));
+  v_hora_fin TEXT := btrim(COALESCE(p_payload->>'hora_fin', ''));
+  v_reg_ini TEXT := btrim(COALESCE(p_payload->>'reg_inicio_uuid', ''));
+  v_reg_fin TEXT := btrim(COALESCE(p_payload->>'reg_fin_uuid', ''));
+  v_motivo TEXT := btrim(COALESCE(p_payload->>'motivo', ''));
+  v_justif TEXT := btrim(COALESCE(p_payload->>'justificante', ''));
+  v_id_txt TEXT := btrim(COALESCE(p_payload->>'id', ''));
+  v_conc_txt TEXT := btrim(COALESCE(p_payload->>'concepto_id', ''));
+  v_id UUID;
+  v_conc_id UUID;
+  v_concepto public._ace_conceptos_permiso%ROWTYPE;
+  v_row public._ace_permisos%ROWTYPE;
+  v_estado TEXT;
+  v_aprobado_por TEXT := '';
+  v_pre_id UUID;
+BEGIN
+  IF v_cid = '' OR v_cid IN ('__JEFE__', '__SUPER__') THEN
+    RAISE EXCEPTION 'Solo las credenciales de empresa permiten registrar permisos desde el terminal.';
+  END IF;
+
+  PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
+
+  IF v_num = '' OR v_emp_cod <> v_cid THEN
+    RAISE EXCEPTION 'El empleado % no pertenece a la empresa %.', v_num, v_cid;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.empleados e
+    WHERE e.num_empleado = v_num AND e.activo = true
+  ) THEN
+    RAISE EXCEPTION 'Empleado % no encontrado o dado de baja.', v_num;
+  END IF;
+
+  BEGIN
+    IF v_id_txt <> '' THEN v_id := v_id_txt::UUID; END IF;
+  EXCEPTION WHEN others THEN
+    v_id := NULL;
+  END;
+
+  IF v_accion = 'FINALIZAR' THEN
+    IF v_hora_fin !~ '^\d{2}:\d{2}(:\d{2})?$' THEN
+      RAISE EXCEPTION 'Hora de regreso no válida.';
+    END IF;
+
+    SELECT * INTO v_row
+    FROM public._ace_permisos p
+    WHERE p.empresa = v_cid
+      AND p.num_empleado = v_num
+      AND (
+        (v_id IS NOT NULL AND p.id = v_id)
+        OR (v_reg_ini <> '' AND p.reg_inicio_uuid = v_reg_ini)
+        OR (v_fecha <> '' AND p.fecha = v_fecha AND btrim(p.hora_fin) = '')
+      )
+    ORDER BY p.creado_utc DESC
+    LIMIT 1;
+
+    IF FOUND THEN
+      UPDATE public._ace_permisos
+      SET hora_fin = v_hora_fin,
+          reg_fin_uuid = COALESCE(NULLIF(v_reg_fin, ''), reg_fin_uuid),
+          justificante = CASE WHEN v_justif <> '' THEN v_justif ELSE justificante END,
+          actualizado = now()
+      WHERE id = v_row.id
+      RETURNING * INTO v_row;
+
+      RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+    END IF;
+  END IF;
+
+  IF v_fecha !~ '^\d{2}/\d{2}/\d{4}$' OR v_hora_ini !~ '^\d{2}:\d{2}(:\d{2})?$' THEN
+    RAISE EXCEPTION 'Fecha u hora de inicio del permiso no válida.';
+  END IF;
+
+  BEGIN
+    IF v_conc_txt <> '' THEN v_conc_id := v_conc_txt::UUID; END IF;
+  EXCEPTION WHEN others THEN
+    v_conc_id := NULL;
+  END;
+
+  IF v_conc_id IS NULL THEN
+    RAISE EXCEPTION 'Concepto de permiso obligatorio.';
+  END IF;
+
+  SELECT * INTO v_concepto
+  FROM public._ace_conceptos_permiso cp
+  WHERE cp.id = v_conc_id
+    AND cp.activo = true
+    AND cp.empresa IN (v_cid, '__GLOBAL__')
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'El concepto de permiso seleccionado no está activo o no pertenece a esta empresa.';
+  END IF;
+
+  IF v_concepto.requiere_justificante AND v_justif = '' AND v_motivo = '' THEN
+    RAISE EXCEPTION 'El concepto «%» requiere indicar motivo o referencia de justificante.', v_concepto.nombre;
+  END IF;
+
+  -- Si existe permiso ya registrado para este reg_inicio_uuid, actualizar idempotentemente
+  IF v_reg_ini <> '' THEN
+    SELECT * INTO v_row
+    FROM public._ace_permisos p
+    WHERE p.empresa = v_cid AND p.reg_inicio_uuid = v_reg_ini
+    LIMIT 1;
+    IF FOUND THEN
+      IF v_hora_fin <> '' THEN
+        UPDATE public._ace_permisos
+        SET hora_fin = v_hora_fin,
+            reg_fin_uuid = COALESCE(NULLIF(v_reg_fin, ''), reg_fin_uuid),
+            justificante = CASE WHEN v_justif <> '' THEN v_justif ELSE justificante END,
+            actualizado = now()
+        WHERE id = v_row.id
+        RETURNING * INTO v_row;
+      END IF;
+      RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+    END IF;
+  END IF;
+
+  -- Comprobar si existe ventana preautorizada por admin para este empleado/fecha/concepto
+  SELECT p.id INTO v_pre_id
+  FROM public._ace_permisos p
+  WHERE p.empresa = v_cid
+    AND p.num_empleado = v_num
+    AND p.fecha = v_fecha
+    AND p.origen = 'ADMIN_PREAUTORIZADO'
+    AND p.estado = 'APROBADO'
+    AND (p.concepto_id = v_concepto.id OR p.concepto_codigo = v_concepto.codigo)
+    AND btrim(p.reg_inicio_uuid) = ''
+    AND p.hora_inicio ~ '^\d{2}:\d{2}(:\d{2})?$'
+    AND v_hora_ini::TIME >= (p.hora_inicio::TIME - interval '30 minutes')
+    AND (
+      btrim(p.hora_fin) = ''
+      OR (p.hora_fin ~ '^\d{2}:\d{2}(:\d{2})?$' AND v_hora_ini::TIME <= (p.hora_fin::TIME + interval '30 minutes'))
+    )
+  ORDER BY p.creado_utc DESC
+  LIMIT 1;
+
+  IF v_pre_id IS NOT NULL THEN
+    UPDATE public._ace_permisos
+    SET hora_inicio = v_hora_ini,
+        hora_fin = CASE WHEN v_hora_fin <> '' THEN v_hora_fin ELSE '' END,
+        reg_inicio_uuid = v_reg_ini,
+        reg_fin_uuid = v_reg_fin,
+        motivo = CASE WHEN v_motivo <> '' THEN v_motivo ELSE motivo END,
+        justificante = CASE WHEN v_justif <> '' THEN v_justif ELSE justificante END,
+        actualizado = now()
+    WHERE id = v_pre_id
+    RETURNING * INTO v_row;
+
+    RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+  END IF;
+
+  IF NOT v_concepto.requiere_aprobacion THEN
+    v_estado := 'APROBADO';
+    v_aprobado_por := 'AUTO (concepto)';
+  ELSE
+    v_estado := 'PENDIENTE';
+    v_aprobado_por := '';
+  END IF;
+
+  INSERT INTO public._ace_permisos (
+    id, empresa, num_empleado, concepto_id, concepto_codigo, concepto_nombre, computo,
+    fecha, hora_inicio, hora_fin, reg_inicio_uuid, reg_fin_uuid,
+    motivo, justificante, estado, origen, aprobado_por, creado_utc, actualizado
+  )
+  VALUES (
+    COALESCE(v_id, gen_random_uuid()),
+    v_cid,
+    v_num,
+    v_concepto.id,
+    v_concepto.codigo,
+    v_concepto.nombre,
+    v_concepto.computo,
+    v_fecha,
+    v_hora_ini,
+    v_hora_fin,
+    v_reg_ini,
+    v_reg_fin,
+    v_motivo,
+    v_justif,
+    v_estado,
+    'EMPLEADO',
+    v_aprobado_por,
+    now(),
+    now()
+  )
+  RETURNING * INTO v_row;
+
+  RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_concepto(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_concepto JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT := upper(btrim(COALESCE(p_concepto->>'empresa', '__GLOBAL__')));
+  v_nom TEXT := btrim(COALESCE(p_concepto->>'nombre', ''));
+  v_cod TEXT := upper(btrim(COALESCE(p_concepto->>'codigo', '')));
+  v_comp TEXT := upper(btrim(COALESCE(p_concepto->>'computo', 'PERMISO_RETRIBUIDO')));
+  v_req_ap BOOLEAN := COALESCE((p_concepto->>'requiere_aprobacion')::BOOLEAN, true);
+  v_req_ju BOOLEAN := COALESCE((p_concepto->>'requiere_justificante')::BOOLEAN, false);
+  v_act BOOLEAN := COALESCE((p_concepto->>'activo')::BOOLEAN, true);
+  v_id_txt TEXT := btrim(COALESCE(p_concepto->>'id', ''));
+  v_id UUID;
+  v_row public._ace_conceptos_permiso%ROWTYPE;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    v_emp := v_alc;
+  ELSIF v_emp = '' THEN
+    v_emp := '__GLOBAL__';
+  END IF;
+
+  IF v_nom = '' THEN
+    RAISE EXCEPTION 'El nombre del concepto es obligatorio.';
+  END IF;
+  IF v_comp NOT IN ('TRABAJO_EFECTIVO', 'PERMISO_RETRIBUIDO', 'DESCONTAR') THEN
+    RAISE EXCEPTION 'Cómputo de permiso no válido: %.', v_comp;
+  END IF;
+
+  IF v_cod = '' THEN
+    v_cod := trim(both '_' from regexp_replace(upper(v_nom), '[^A-Z0-9]+', '_', 'g'));
+  ELSE
+    v_cod := trim(both '_' from regexp_replace(v_cod, '[^A-Z0-9_]+', '_', 'g'));
+  END IF;
+  IF v_cod = '' THEN
+    v_cod := 'CONCEPTO_' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 6);
+  END IF;
+
+  BEGIN
+    IF v_id_txt <> '' THEN v_id := v_id_txt::UUID; END IF;
+  EXCEPTION WHEN others THEN
+    v_id := NULL;
+  END;
+
+  IF v_id IS NOT NULL THEN
+    SELECT * INTO v_row FROM public._ace_conceptos_permiso WHERE id = v_id;
+    IF FOUND THEN
+      IF v_rol <> '__SUPER__' AND v_row.empresa <> v_alc THEN
+        RAISE EXCEPTION 'No tienes permiso para modificar conceptos globales o de otra empresa.';
+      END IF;
+      UPDATE public._ace_conceptos_permiso
+      SET codigo = v_cod,
+          nombre = v_nom,
+          computo = v_comp,
+          requiere_aprobacion = v_req_ap,
+          requiere_justificante = v_req_ju,
+          activo = v_act,
+          actualizado = now()
+      WHERE id = v_id
+      RETURNING * INTO v_row;
+    ELSE
+      v_id := NULL;
+    END IF;
+  END IF;
+
+  IF v_id IS NULL THEN
+    INSERT INTO public._ace_conceptos_permiso (
+      empresa, codigo, nombre, computo, requiere_aprobacion, requiere_justificante, activo, actualizado
+    )
+    VALUES (v_emp, v_cod, v_nom, v_comp, v_req_ap, v_req_ju, v_act, now())
+    ON CONFLICT (empresa, codigo) DO UPDATE SET
+      nombre = EXCLUDED.nombre,
+      computo = EXCLUDED.computo,
+      requiere_aprobacion = EXCLUDED.requiere_aprobacion,
+      requiere_justificante = EXCLUDED.requiere_justificante,
+      activo = EXCLUDED.activo,
+      actualizado = now()
+    RETURNING * INTO v_row;
+  END IF;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'GUARDAR_CONCEPTO_PERMISO',
+    v_row.codigo || ' - ' || v_row.nombre || ' (' || v_row.computo || ')'
+  );
+
+  RETURN jsonb_build_object('ok', true, 'concepto', to_jsonb(v_row));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_eliminar_concepto(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_id UUID
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_row public._ace_conceptos_permiso%ROWTYPE;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  SELECT * INTO v_row FROM public._ace_conceptos_permiso WHERE id = p_id;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_row.empresa <> v_alc THEN
+    RAISE EXCEPTION 'Solo el Superusuario puede eliminar conceptos globales o de otra empresa.';
+  END IF;
+
+  DELETE FROM public._ace_conceptos_permiso WHERE id = p_id;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_row.empresa,
+    CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END,
+    'ELIMINAR_CONCEPTO_PERMISO',
+    v_row.codigo || ' - ' || v_row.nombre
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_permiso(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_permiso JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_num TEXT := btrim(COALESCE(p_permiso->>'num_empleado', ''));
+  v_emp_cod TEXT := upper(split_part(v_num, '.', 1));
+  v_fecha TEXT := btrim(COALESCE(p_permiso->>'fecha', ''));
+  v_hora_ini TEXT := btrim(COALESCE(p_permiso->>'hora_inicio', ''));
+  v_hora_fin TEXT := btrim(COALESCE(p_permiso->>'hora_fin', ''));
+  v_motivo TEXT := btrim(COALESCE(p_permiso->>'motivo', ''));
+  v_justif TEXT := btrim(COALESCE(p_permiso->>'justificante', ''));
+  v_origen TEXT := upper(btrim(COALESCE(p_permiso->>'origen', 'ADMIN_PREAUTORIZADO')));
+  v_estado TEXT := upper(btrim(COALESCE(p_permiso->>'estado', 'APROBADO')));
+  v_conc_txt TEXT := btrim(COALESCE(p_permiso->>'concepto_id', ''));
+  v_id_txt TEXT := btrim(COALESCE(p_permiso->>'id', ''));
+  v_conc_id UUID;
+  v_id UUID;
+  v_concepto public._ace_conceptos_permiso%ROWTYPE;
+  v_row public._ace_permisos%ROWTYPE;
+  v_actor TEXT;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  v_actor := CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END;
+
+  IF v_num = '' OR v_emp_cod = '' THEN
+    RAISE EXCEPTION 'Empleado no válido para el permiso.';
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_emp_cod <> v_alc THEN
+    RAISE EXCEPTION 'No tienes permiso para gestionar permisos de la empresa %.', v_emp_cod;
+  END IF;
+  IF v_fecha !~ '^\d{2}/\d{2}/\d{4}$' OR v_hora_ini !~ '^\d{2}:\d{2}(:\d{2})?$' THEN
+    RAISE EXCEPTION 'Fecha u hora de inicio no válida.';
+  END IF;
+  IF v_hora_fin <> '' AND v_hora_fin !~ '^\d{2}:\d{2}(:\d{2})?$' THEN
+    RAISE EXCEPTION 'Hora de fin no válida.';
+  END IF;
+  IF v_origen NOT IN ('EMPLEADO', 'ADMIN_PREAUTORIZADO', 'ADMIN_CLASIFICADO') THEN
+    v_origen := 'ADMIN_PREAUTORIZADO';
+  END IF;
+  IF v_estado NOT IN ('PENDIENTE', 'APROBADO', 'RECHAZADO') THEN
+    v_estado := 'APROBADO';
+  END IF;
+
+  BEGIN
+    IF v_conc_txt <> '' THEN v_conc_id := v_conc_txt::UUID; END IF;
+  EXCEPTION WHEN others THEN
+    v_conc_id := NULL;
+  END;
+
+  IF v_conc_id IS NULL THEN
+    RAISE EXCEPTION 'Debes seleccionar un concepto de permiso.';
+  END IF;
+
+  SELECT * INTO v_concepto
+  FROM public._ace_conceptos_permiso cp
+  WHERE cp.id = v_conc_id
+    AND cp.empresa IN (v_emp_cod, '__GLOBAL__')
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Concepto de permiso no encontrado para esta empresa.';
+  END IF;
+
+  BEGIN
+    IF v_id_txt <> '' THEN v_id := v_id_txt::UUID; END IF;
+  EXCEPTION WHEN others THEN
+    v_id := NULL;
+  END;
+
+  IF v_id IS NOT NULL THEN
+    UPDATE public._ace_permisos
+    SET concepto_id = v_concepto.id,
+        concepto_codigo = v_concepto.codigo,
+        concepto_nombre = v_concepto.nombre,
+        computo = v_concepto.computo,
+        fecha = v_fecha,
+        hora_inicio = v_hora_ini,
+        hora_fin = v_hora_fin,
+        motivo = v_motivo,
+        justificante = v_justif,
+        estado = v_estado,
+        origen = v_origen,
+        aprobado_por = v_actor,
+        actualizado = now()
+    WHERE id = v_id
+      AND empresa = v_emp_cod
+    RETURNING * INTO v_row;
+  END IF;
+
+  IF v_row.id IS NULL THEN
+    INSERT INTO public._ace_permisos (
+      empresa, num_empleado, concepto_id, concepto_codigo, concepto_nombre, computo,
+      fecha, hora_inicio, hora_fin, reg_inicio_uuid, reg_fin_uuid,
+      motivo, justificante, estado, origen, aprobado_por, creado_utc, actualizado
+    )
+    VALUES (
+      v_emp_cod, v_num, v_concepto.id, v_concepto.codigo, v_concepto.nombre, v_concepto.computo,
+      v_fecha, v_hora_ini, v_hora_fin,
+      btrim(COALESCE(p_permiso->>'reg_inicio_uuid', '')),
+      btrim(COALESCE(p_permiso->>'reg_fin_uuid', '')),
+      v_motivo, v_justif, v_estado, v_origen, v_actor, now(), now()
+    )
+    RETURNING * INTO v_row;
+  END IF;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp_cod,
+    v_actor,
+    'GUARDAR_PERMISO',
+    v_num || ' · ' || v_row.concepto_nombre || ' · ' || v_fecha || ' ' || v_hora_ini || CASE WHEN v_hora_fin <> '' THEN '-' || v_hora_fin ELSE '' END
+  );
+
+  RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_resolver_permiso(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_id UUID,
+  p_estado TEXT,
+  p_concepto_id UUID DEFAULT NULL,
+  p_justificante TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_est TEXT := upper(btrim(COALESCE(p_estado, '')));
+  v_row public._ace_permisos%ROWTYPE;
+  v_conc public._ace_conceptos_permiso%ROWTYPE;
+  v_actor TEXT;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  v_actor := CASE WHEN v_rol = '__SUPER__' THEN 'SUPER' ELSE 'ADMIN:' || v_alc END;
+
+  IF v_est NOT IN ('PENDIENTE', 'APROBADO', 'RECHAZADO') THEN
+    RAISE EXCEPTION 'Estado de permiso no válido: %.', v_est;
+  END IF;
+
+  SELECT * INTO v_row FROM public._ace_permisos WHERE id = p_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Permiso no encontrado.';
+  END IF;
+  IF v_rol <> '__SUPER__' AND v_row.empresa <> v_alc THEN
+    RAISE EXCEPTION 'No tienes permiso para resolver solicitudes de otra empresa.';
+  END IF;
+
+  IF p_concepto_id IS NOT NULL THEN
+    SELECT * INTO v_conc
+    FROM public._ace_conceptos_permiso
+    WHERE id = p_concepto_id AND empresa IN (v_row.empresa, '__GLOBAL__')
+    LIMIT 1;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Concepto de permiso no válido para esta empresa.';
+    END IF;
+  END IF;
+
+  UPDATE public._ace_permisos
+  SET estado = v_est,
+      aprobado_por = CASE WHEN v_est = 'PENDIENTE' THEN '' ELSE v_actor END,
+      concepto_id = COALESCE(v_conc.id, concepto_id),
+      concepto_codigo = COALESCE(NULLIF(v_conc.codigo, ''), concepto_codigo),
+      concepto_nombre = COALESCE(NULLIF(v_conc.nombre, ''), concepto_nombre),
+      computo = COALESCE(NULLIF(v_conc.computo, ''), computo),
+      justificante = CASE WHEN p_justificante IS NOT NULL THEN btrim(p_justificante) ELSE justificante END,
+      actualizado = now()
+  WHERE id = p_id
+  RETURNING * INTO v_row;
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_row.empresa,
+    v_actor,
+    'RESOLVER_PERMISO_' || v_est,
+    v_row.num_empleado || ' · ' || v_row.concepto_nombre || ' (' || v_row.fecha || ' ' || v_row.hora_inicio || ')'
+  );
+
+  RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+END;
+$$;
+
 -- Permisos de ejecución para el cliente anon de la PWA
 REVOKE ALL ON FUNCTION public._ace_validar_empresa_nube(TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ace_resolver_admin(TEXT, TEXT, TEXT) FROM PUBLIC;
@@ -1376,6 +2064,8 @@ GRANT EXECUTE ON FUNCTION public.ace_admin_bootstrap_empresa(TEXT, TEXT, TEXT) T
 GRANT EXECUTE ON FUNCTION public.ace_admin_verificar(TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_credencial_empresa(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_listar_reglas_y_festivos(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_listar_conceptos_y_permisos(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_registrar_permiso_empleado(TEXT, TEXT, JSONB) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_obtener_panel(TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_listar_eventos(TEXT, TEXT, TEXT, TEXT, BIGINT, INTEGER, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_empresa(TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN, BOOLEAN, INTEGER, TEXT, BOOLEAN) TO anon, authenticated;
@@ -1386,6 +2076,10 @@ GRANT EXECUTE ON FUNCTION public.ace_admin_revocar_dispositivo(TEXT, TEXT, TEXT,
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_festivos(TEXT, TEXT, TEXT, TEXT, TEXT[], TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_eliminar_festivo(TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_reglas(TEXT, TEXT, TEXT, TEXT, BOOLEAN, INTEGER, INTEGER[], BOOLEAN, INTEGER, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_concepto(TEXT, TEXT, TEXT, JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_eliminar_concepto(TEXT, TEXT, TEXT, UUID) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_permiso(TEXT, TEXT, TEXT, JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_resolver_permiso(TEXT, TEXT, TEXT, UUID, TEXT, UUID, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_procesar_marcajes_automaticos_nube(TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 
 -- 9. (OPCIONAL) Marcaje automático 24/7 en la nube cada 5 minutos mediante pg_cron:

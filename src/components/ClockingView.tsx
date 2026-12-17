@@ -1,6 +1,7 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {
   AlertTriangle,
+  Briefcase,
   CheckCircle2,
   Clock,
   Coffee,
@@ -17,6 +18,7 @@ import {
   construirFilas,
   dateKeyFromDate,
   estadoEmpleado,
+  etiquetaComputoPermiso,
   fmtHm,
   separarClaveEmpleado,
 } from '../ace/shifts';
@@ -28,9 +30,11 @@ import {
 } from '../ace/crypto';
 import type {
   CloudConfig,
+  ConceptoPermisoNube,
   CorreccionV3,
   Empleado,
   Empresa,
+  PermisoNube,
   RegistroV3,
   TipoRegistro,
 } from '../ace/types';
@@ -41,6 +45,8 @@ interface ClockingViewProps {
   empleados: Record<string, Empleado>;
   registros: RegistroV3[];
   correcciones: CorreccionV3[];
+  conceptosPermiso: ConceptoPermisoNube[];
+  permisos: PermisoNube[];
   esModoJefe: boolean;
   esClaveJefe: boolean;
   bloqueadoParaEmpleado: boolean;
@@ -54,6 +60,11 @@ interface ClockingViewProps {
   onRegistrarMarcaje: (
     empKey: string,
     tipo: TipoRegistro,
+    permisoOpciones?: {
+      concepto: ConceptoPermisoNube;
+      motivo: string;
+      justificante: string;
+    },
   ) => {ok: true; registro: RegistroV3} | {ok: false; error: string};
   onGoToCloud: () => void;
   onEmpleadoAutenticado: (empKey: string) => void;
@@ -67,6 +78,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   empleados,
   registros,
   correcciones,
+  conceptosPermiso,
+  permisos,
   esModoJefe,
   esClaveJefe,
   bloqueadoParaEmpleado,
@@ -87,6 +100,10 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   const [verClave, setVerClave] = useState(false);
   const [desbloqueadoKey, setDesbloqueadoKey] = useState<string | null>(null);
   const [segundosRestantes, setSegundosRestantes] = useState(0);
+  const [mostrarPermisoPanel, setMostrarPermisoPanel] = useState(false);
+  const [conceptoPermisoId, setConceptoPermisoId] = useState('');
+  const [motivoPermiso, setMotivoPermiso] = useState('');
+  const [justificantePermiso, setJustificantePermiso] = useState('');
   const [feedback, setFeedback] = useState<{
     tipo: 'ok' | 'error' | 'aviso';
     titulo: string;
@@ -145,14 +162,48 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
     [empresas, empresaCodigoActual],
   );
 
+  const conceptosDisponibles = useMemo(() => {
+    const activos = conceptosPermiso.filter(
+      (c) => c.activo && (c.empresa === empresaCodigoActual || c.empresa === '__GLOBAL__'),
+    );
+    const porCodigo = new Map<string, ConceptoPermisoNube>();
+    for (const c of activos) {
+      const prev = porCodigo.get(c.codigo);
+      if (!prev || c.empresa === empresaCodigoActual) {
+        porCodigo.set(c.codigo, c);
+      }
+    }
+    return Array.from(porCodigo.values()).sort((a, b) => a.nombre.localeCompare(b.nombre));
+  }, [conceptosPermiso, empresaCodigoActual]);
+
+  useEffect(() => {
+    if (
+      conceptosDisponibles.length > 0 &&
+      !conceptosDisponibles.some((c) => c.id === conceptoPermisoId)
+    ) {
+      setConceptoPermisoId(conceptosDisponibles[0].id);
+    }
+  }, [conceptosDisponibles, conceptoPermisoId]);
+
+  const conceptoSeleccionado = useMemo(
+    () => conceptosDisponibles.find((c) => c.id === conceptoPermisoId) ?? null,
+    [conceptosDisponibles, conceptoPermisoId],
+  );
+
   const empKeyActual = claveEmpleado(empresaCodigoActual, numLocalEfectivo);
   const empleadoActual = empleados[empKeyActual] ?? null;
   const datosDesbloqueados = Boolean(desbloqueadoKey && desbloqueadoKey === empKeyActual && empleadoActual);
 
   const estadoActual = useMemo(() => {
     if (!datosDesbloqueados) return null;
-    return estadoEmpleado(registros, correcciones, empKeyActual, ahora.getTime());
-  }, [datosDesbloqueados, registros, correcciones, empKeyActual, ahora]);
+    return estadoEmpleado(registros, correcciones, empKeyActual, ahora.getTime(), permisos);
+  }, [datosDesbloqueados, registros, correcciones, empKeyActual, ahora, permisos]);
+
+  const permisosHoyEmpleado = useMemo(() => {
+    if (!datosDesbloqueados) return [];
+    const fechaEs = formatFechaEs(ahora);
+    return permisos.filter((p) => p.num_empleado === empKeyActual && p.fecha === fechaEs);
+  }, [datosDesbloqueados, ahora, permisos, empKeyActual]);
 
   const horasHoy = useMemo(() => {
     if (!datosDesbloqueados) return null;
@@ -161,17 +212,29 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       registros,
       correcciones,
       empleados,
+      permisos,
       numFiltro: empKeyActual,
       pausaComputa: cloudCfg.pausaComputaComoTrabajo,
       ahoraMs: ahora.getTime(),
     });
     const relevantes = filas.filter((f) => f.dateKey === hoyKey || f.en_curso);
     const total = relevantes.reduce((acc, f) => acc + f.trabajo_s, 0);
+    const computable = relevantes.reduce((acc, f) => acc + f.computable_s, 0);
     return {
       total_s: total,
+      computable_s: computable,
       enCurso: relevantes.some((f) => f.en_curso),
     };
-  }, [datosDesbloqueados, ahora, registros, correcciones, empleados, empKeyActual, cloudCfg.pausaComputaComoTrabajo]);
+  }, [
+    datosDesbloqueados,
+    ahora,
+    registros,
+    correcciones,
+    empleados,
+    permisos,
+    empKeyActual,
+    cloudCfg.pausaComputaComoTrabajo,
+  ]);
 
   const validarAcceso = (): {ok: boolean; key: string} => {
     setFeedback(null);
@@ -265,15 +328,18 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       });
       return;
     }
+    const etiquetaOp =
+      res.registro.origen === 'PERMISO_REGRESO' ? 'Fin permiso / Reincorporación' : tipo;
     setUltimoReciboUuid(res.registro.evento_uuid);
+    setMostrarPermisoPanel(false);
     setClave('');
     setDesbloqueadoKey(null);
     setSegundosRestantes(0);
     setFeedback({
       tipo: dispositivoEnrolado ? 'ok' : 'aviso',
       titulo: dispositivoEnrolado
-        ? `Marcaje guardado: ${tipo}`
-        : `Marcaje guardado en local: ${tipo} (pendiente de enrolar dispositivo)`,
+        ? `Marcaje guardado: ${etiquetaOp}`
+        : `Marcaje guardado en local: ${etiquetaOp} (pendiente de enrolar dispositivo)`,
       detalle: dispositivoEnrolado
         ? `Sellado a las ${res.registro.hora} · Secuencia #${res.registro.seq} · Sincronizando con Supabase…`
         : bloqueadoParaEmpleado
@@ -282,6 +348,77 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
     });
   };
 
+  const handleFicharPermisoSalida = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (esModoJefe) {
+      setFeedback({
+        tipo: 'aviso',
+        titulo: 'Modo consulta (JEFE)',
+        detalle: 'El perfil __JEFE__ es de solo lectura y no permite registrar fichajes.',
+      });
+      return;
+    }
+    if (!conceptoSeleccionado) {
+      setFeedback({
+        tipo: 'aviso',
+        titulo: 'Concepto de permiso requerido',
+        detalle: 'No hay conceptos de permiso activos disponibles para esta empresa.',
+      });
+      return;
+    }
+    if (
+      conceptoSeleccionado.requiere_justificante &&
+      !motivoPermiso.trim() &&
+      !justificantePermiso.trim()
+    ) {
+      setFeedback({
+        tipo: 'aviso',
+        titulo: 'Justificante / motivo requerido',
+        detalle: `El concepto «${conceptoSeleccionado.nombre}» requiere indicar motivo o referencia de justificante.`,
+      });
+      return;
+    }
+
+    const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : validarAcceso();
+    if (!acceso.ok) return;
+
+    const res = onRegistrarMarcaje(acceso.key, 'INICIO PAUSA', {
+      concepto: conceptoSeleccionado,
+      motivo: motivoPermiso,
+      justificante: justificantePermiso,
+    });
+    if (!res.ok) {
+      setFeedback({
+        tipo: 'error',
+        titulo: 'No se pudo iniciar la salida por permiso',
+        detalle: res.error,
+      });
+      return;
+    }
+
+    setUltimoReciboUuid(res.registro.evento_uuid);
+    setMostrarPermisoPanel(false);
+    setMotivoPermiso('');
+    setJustificantePermiso('');
+    setClave('');
+    setDesbloqueadoKey(null);
+    setSegundosRestantes(0);
+    setFeedback({
+      tipo: dispositivoEnrolado ? 'ok' : 'aviso',
+      titulo: `Salida por permiso registrada: ${conceptoSeleccionado.nombre}`,
+      detalle: `Sellado a las ${res.registro.hora} · ${
+        conceptoSeleccionado.requiere_aprobacion
+          ? 'Pendiente de aprobación (o enlace con preautorización)'
+          : 'Aprobado automáticamente'
+      }. Al regresar pulsa «Fin permiso / Reincorporación».`,
+    });
+  };
+
+  const enPermisoActualmente = Boolean(
+    estadoActual?.estado === 'PAUSA' &&
+      (estadoActual.permisoActivo || estadoActual.ultimo?.origen === 'PERMISO_SALIDA'),
+  );
+
   const puedeEntrada = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'FUERA');
   const puedeInicioPausa =
     !esModoJefe &&
@@ -289,6 +426,10 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       (estadoActual?.estado === 'DENTRO' && !estadoActual.pausaCompletada));
   const puedeFinPausa = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'PAUSA');
   const puedeSalida = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'DENTRO');
+  const puedePermisoSalida =
+    !esModoJefe &&
+    conceptosDisponibles.length > 0 &&
+    (!datosDesbloqueados || estadoActual?.estado === 'DENTRO');
 
   const fechaLarga = useMemo(
     () =>
@@ -607,9 +748,127 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
               className="min-h-[52px] rounded-xl bg-sky-700 text-white px-4 py-3 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-sky-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               <Play className="w-4 h-4 shrink-0" />
-              <span className="whitespace-nowrap">Fin Pausa</span>
+              <span className="whitespace-nowrap">
+                {enPermisoActualmente ? 'Fin permiso / Reinc.' : 'Fin Pausa'}
+              </span>
             </button>
           </div>
+
+          {!esModoJefe && conceptosDisponibles.length > 0 && (
+            <div className="mt-3">
+              <button
+                type="button"
+                disabled={!puedePermisoSalida}
+                onClick={() => setMostrarPermisoPanel((v) => !v)}
+                className="w-full min-h-[48px] rounded-xl border border-[#0F3D6E]/30 bg-slate-50 px-4 py-2.5 text-sm font-semibold text-[#0F3D6E] flex items-center justify-center gap-2 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Briefcase className="w-4 h-4 shrink-0" />
+                <span className="whitespace-nowrap">
+                  {mostrarPermisoPanel
+                    ? 'Ocultar salida por permiso'
+                    : 'Permiso / Salida autorizada'}
+                </span>
+              </button>
+
+              {mostrarPermisoPanel && puedePermisoSalida && (
+                <form
+                  onSubmit={handleFicharPermisoSalida}
+                  className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold text-slate-900">
+                      Registrar salida por permiso o gestión externa
+                    </h3>
+                    {conceptoSeleccionado && (
+                      <span className="text-[11px] font-semibold text-[#0F3D6E]">
+                        {etiquetaComputoPermiso(conceptoSeleccionado.computo)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="perm-concepto"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Concepto
+                    </label>
+                    <select
+                      id="perm-concepto"
+                      value={conceptoPermisoId}
+                      onChange={(e) => setConceptoPermisoId(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                    >
+                      {conceptosDisponibles.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.nombre} ({etiquetaComputoPermiso(c.computo)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="perm-motivo"
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Motivo / Destino {conceptoSeleccionado?.requiere_justificante ? '(obligatorio si sin ref.)' : '(opcional)'}
+                      </label>
+                      <input
+                        id="perm-motivo"
+                        type="text"
+                        value={motivoPermiso}
+                        onChange={(e) => setMotivoPermiso(e.target.value)}
+                        placeholder="Ej. Notaría, cita médico, lactancia…"
+                        className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="perm-justif"
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Justificante / Ref. {conceptoSeleccionado?.requiere_justificante ? '*' : '(opcional)'}
+                      </label>
+                      <input
+                        id="perm-justif"
+                        type="text"
+                        value={justificantePermiso}
+                        onChange={(e) => setJustificantePermiso(e.target.value)}
+                        placeholder="Nº parte, correo o referencia"
+                        className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                      />
+                    </div>
+                  </div>
+
+                  {conceptoSeleccionado && (
+                    <p className="text-[11px] text-slate-600">
+                      {conceptoSeleccionado.requiere_aprobacion
+                        ? 'Requiere validación del responsable (salvo si ya tienes una ventana preautorizada hoy).'
+                        : 'Este concepto se aprueba automáticamente al fichar.'}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMostrarPermisoPanel(false)}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0F3D6E] text-white text-xs font-semibold hover:bg-[#0B2E54] cursor-pointer whitespace-nowrap"
+                    >
+                      Confirmar salida por permiso
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
@@ -647,7 +906,9 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
                         ? 'Trabajando (pausa hecha)'
                         : 'Trabajando'
                       : estadoActual?.estado === 'PAUSA'
-                        ? 'En pausa'
+                        ? enPermisoActualmente
+                          ? `En permiso (${estadoActual?.permisoActivo?.concepto_nombre || 'Salida autorizada'})`
+                          : 'En pausa'
                         : estadoActual?.estado === 'CADUCADA'
                           ? 'Jornada sin cerrar'
                           : 'Fuera de jornada'}
@@ -657,7 +918,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
                 <div>
                   <p className="text-xs text-slate-500">Acumulado hoy</p>
                   <p className="font-mono text-sm font-bold text-slate-900 tabular-nums mt-0.5">
-                    {horasHoy ? fmtHm(horasHoy.total_s) : '0h 0m'}
+                    {horasHoy ? fmtHm(horasHoy.computable_s) : '0h 0m'}
                     {horasHoy?.enCurso ? ' · en curso' : ''}
                   </p>
                 </div>
@@ -677,6 +938,37 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
                   </strong>
                 </span>
               </div>
+
+              {permisosHoyEmpleado.length > 0 && (
+                <div className="pt-3 border-t border-slate-100 space-y-1.5">
+                  <p className="text-xs font-semibold text-slate-700">Permisos de hoy</p>
+                  <ul className="space-y-1 text-xs">
+                    {permisosHoyEmpleado.map((p) => (
+                      <li key={p.id} className="flex items-center justify-between gap-2 text-slate-600">
+                        <span className="truncate font-medium text-slate-800">
+                          {p.concepto_nombre} ({p.hora_inicio.slice(0, 5)}
+                          {p.hora_fin ? `–${p.hora_fin.slice(0, 5)}` : '–en curso'})
+                        </span>
+                        <span
+                          className={`font-semibold whitespace-nowrap ${
+                            p.estado === 'APROBADO'
+                              ? 'text-emerald-700'
+                              : p.estado === 'RECHAZADO'
+                                ? 'text-rose-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {p.estado === 'APROBADO'
+                            ? 'Aprobado'
+                            : p.estado === 'RECHAZADO'
+                              ? 'Rechazado'
+                              : 'Pendiente'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           ) : (
             <p className="mt-2 text-xs text-slate-500 leading-relaxed">

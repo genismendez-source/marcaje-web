@@ -24,6 +24,8 @@ const KEYS = {
   CURSORS: 'ace_movil_sync_cursors_v3',
   FESTIVOS: 'ace_movil_festivos_v4',
   REGLAS: 'ace_movil_reglas_v4',
+  CONCEPTOS_PERMISO: 'ace_movil_conceptos_permiso_v4',
+  PERMISOS: 'ace_movil_permisos_v4',
 } as const;
 
 function readJson<T>(key: string, fallback: T): T {
@@ -161,6 +163,67 @@ export function cargarReglasEmpresa(): import('./types').ReglaEmpresaNube[] {
 
 export function guardarReglasEmpresa(reglas: import('./types').ReglaEmpresaNube[]): void {
   writeJson(KEYS.REGLAS, reglas);
+}
+
+export function cargarConceptosPermiso(): import('./types').ConceptoPermisoNube[] {
+  return readJson<import('./types').ConceptoPermisoNube[]>(KEYS.CONCEPTOS_PERMISO, []);
+}
+
+export function guardarConceptosPermiso(conceptos: import('./types').ConceptoPermisoNube[]): void {
+  writeJson(KEYS.CONCEPTOS_PERMISO, conceptos);
+}
+
+export function cargarPermisos(): import('./types').PermisoNube[] {
+  return readJson<import('./types').PermisoNube[]>(KEYS.PERMISOS, []);
+}
+
+export function guardarPermisos(permisos: import('./types').PermisoNube[]): void {
+  writeJson(KEYS.PERMISOS, permisos);
+}
+
+export function mergePermisos(
+  locales: import('./types').PermisoNube[],
+  remotos: import('./types').PermisoNube[],
+): import('./types').PermisoNube[] {
+  const byId = new Map<string, import('./types').PermisoNube>();
+  const idByStartUuid = new Map<string, string>();
+
+  for (const p of remotos) {
+    const clean: import('./types').PermisoNube = {...p, subido: true, pendienteAccion: undefined};
+    byId.set(clean.id, clean);
+    if (clean.reg_inicio_uuid) {
+      idByStartUuid.set(clean.reg_inicio_uuid, clean.id);
+    }
+  }
+
+  for (const p of locales) {
+    if (!p.pendienteAccion && p.subido !== false) {
+      continue;
+    }
+    const existingByStart = p.reg_inicio_uuid ? idByStartUuid.get(p.reg_inicio_uuid) : undefined;
+    const targetId = existingByStart ?? p.id;
+    const prevRemote = byId.get(targetId);
+
+    if (!prevRemote) {
+      byId.set(targetId, p);
+      if (p.reg_inicio_uuid) idByStartUuid.set(p.reg_inicio_uuid, targetId);
+    } else if (p.pendienteAccion === 'FINALIZAR' && !prevRemote.hora_fin && p.hora_fin) {
+      byId.set(targetId, {
+        ...prevRemote,
+        hora_fin: p.hora_fin,
+        reg_fin_uuid: p.reg_fin_uuid || prevRemote.reg_fin_uuid,
+        justificante: p.justificante || prevRemote.justificante,
+        subido: false,
+        pendienteAccion: 'FINALIZAR',
+      });
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => {
+    const da = a.fecha.split('/').reverse().join('-') + ' ' + (a.hora_inicio || '');
+    const db = b.fecha.split('/').reverse().join('-') + ' ' + (b.hora_inicio || '');
+    return db.localeCompare(da);
+  });
 }
 
 export function mergeRegistros(locales: RegistroV3[], remotos: RegistroV3[]): RegistroV3[] {
