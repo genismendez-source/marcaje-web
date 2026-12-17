@@ -905,6 +905,14 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                   const val = e.target.value;
                   setEmpresaFiltro(val);
                   sincronizarFormReglasConTarget(val === 'TODAS' ? '__GLOBAL__' : val);
+                  if (val !== 'TODAS') {
+                    setEmpEmpresa(val);
+                    setDispEmpresa(val);
+                    setFestDestino(`__EMPRESA__:${val}`);
+                    setEmprAdminTarget(val);
+                    const encontrada = empresasActivas.find((emp) => emp.codigo === val);
+                    if (encontrada) cargarEmpresaEnForm(encontrada);
+                  }
                 }}
                 className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
               >
@@ -1208,7 +1216,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
 
                 {empleadosFiltrados.length === 0 ? (
                   <div className="p-8 text-center text-xs text-slate-500">
-                    No hay empleados que coincidan con el filtro.
+                    No hay empleados en Supabase que coincidan con el filtro. Si existen en ACE Windows, sincroniza desde el PC Windows para subirlos, o dalos de alta en el formulario superior.
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -1263,21 +1271,48 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
           {seccion === 'empresas' && (
             <>
               <section className="bg-white rounded-2xl border border-slate-200 p-5">
-                <h2 className="text-base font-bold text-slate-900 pb-4 border-b border-slate-100">
-                  {esSuper ? 'Crear o editar empresa' : `Datos de la empresa ${session.empresaAlcance}`}
-                </h2>
+                <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                  <h2 className="text-base font-bold text-slate-900">
+                    {esSuper ? 'Crear o editar empresa' : `Datos de la empresa ${session.empresaAlcance}`}
+                  </h2>
+                  {esSuper && emprCodigo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmprCodigo('');
+                        setEmprNombre('');
+                        setEmprActiva(true);
+                        setEmprAuto(true);
+                        setEmprTol('');
+                        setEmprIcono('');
+                      }}
+                      className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Nueva empresa</span>
+                    </button>
+                  )}
+                </div>
 
                 <form onSubmit={handleGuardarEmpresa} className="mt-4 grid grid-cols-1 sm:grid-cols-12 gap-3">
                   <div className="sm:col-span-3">
                     <label htmlFor="g-empr-cod" className="block text-xs font-semibold text-slate-700 mb-1">
-                      Código
+                      Código (ej. 001)
                     </label>
                     <input
                       id="g-empr-cod"
                       type="text"
                       value={emprCodigo}
                       readOnly={!esSuper}
-                      onChange={(e) => setEmprCodigo(e.target.value)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setEmprCodigo(raw);
+                        const norm = raw.trim().toUpperCase();
+                        const match = empresasActivas.find((emp) => emp.codigo === norm);
+                        if (match) {
+                          cargarEmpresaEnForm(match);
+                        }
+                      }}
                       placeholder="001"
                       className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm font-semibold read-only:bg-slate-100"
                     />
