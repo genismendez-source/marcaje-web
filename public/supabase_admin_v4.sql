@@ -89,7 +89,7 @@ ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS conforme_trabajador INT
 ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS autor TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_evento TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS hash_anterior TEXT NOT NULL DEFAULT '';
-ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS recibido_utc TEXT;
+ALTER TABLE public.correcciones ADD COLUMN IF NOT EXISTS recibido_utc TIMESTAMPTZ DEFAULT now();
 
 UPDATE public.correcciones SET evento_uuid = NULL WHERE btrim(COALESCE(evento_uuid, '')) = '';
 CREATE UNIQUE INDEX IF NOT EXISTS ux_correcciones_evento_uuid ON public.correcciones (evento_uuid);
@@ -719,7 +719,7 @@ BEGIN
     COALESCE(NULLIF(btrim(p_correccion->>'autor'), ''), 'Admin Web'),
     COALESCE(p_correccion->>'hash_evento', ''),
     COALESCE(p_correccion->>'hash_anterior', ''),
-    v_recibido
+    v_now_utc
   )
   ON CONFLICT (evento_uuid) DO NOTHING
   RETURNING id INTO v_id;
@@ -1031,7 +1031,8 @@ DECLARE
   v_motivo TEXT;
   v_uuid TEXT;
   v_mom_utc TIMESTAMPTZ;
-  v_recibido TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
+  v_now_utc TIMESTAMPTZ := now();
+  v_recibido TEXT := to_char(v_now_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
   v_hash TEXT;
   v_solo_salida BOOLEAN;
   v_cod_emp TEXT;
@@ -1196,7 +1197,7 @@ BEGIN
               v_recibido, v_recibido, 'ALTA', v_emp.num_empleado, v_emp.nombre,
               to_char(v_sal_dt, 'DD/MM/YYYY'), to_char(v_sal_dt, 'HH24:MI:SS'),
               'SALIDA', v_motivo, 'AUTO_NUBE', 0, 'SISTEMA (marcaje automático)',
-              v_hash, 'AUTO_NUBE', v_recibido
+              v_hash, 'AUTO_NUBE', v_now_utc
             );
 
             v_generados := v_generados || jsonb_build_object(
@@ -1268,7 +1269,7 @@ BEGIN
               v_recibido, v_recibido, 'ALTA', v_emp.num_empleado, v_emp.nombre,
               to_char(v_ent_dt, 'DD/MM/YYYY'), to_char(v_ent_dt, 'HH24:MI:SS'),
               'ENTRADA', v_motivo, 'AUTO_NUBE', 0, 'SISTEMA (marcaje automático)',
-              v_hash, 'AUTO_NUBE', v_recibido
+              v_hash, 'AUTO_NUBE', v_now_utc
             );
 
             v_generados := v_generados || jsonb_build_object(
