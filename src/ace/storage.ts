@@ -26,6 +26,7 @@ const KEYS = {
   REGLAS: 'ace_movil_reglas_v4',
   CONCEPTOS_PERMISO: 'ace_movil_conceptos_permiso_v4',
   PERMISOS: 'ace_movil_permisos_v4',
+  LICENCIA: 'ace_movil_licencia_v4',
 } as const;
 
 function readJson<T>(key: string, fallback: T): T {
@@ -309,3 +310,16 @@ export function mergeCorrecciones(
     return (a.id ?? 0) - (b.id ?? 0);
   });
 }
+
+export function cargarLicenciaActual(): import('./types').LicenciaEmpresa | null {
+  return readJson<import('./types').LicenciaEmpresa | null>(KEYS.LICENCIA, null);
+}
+
+export function guardarLicenciaActual(lic: import('./types').LicenciaEmpresa | null): void {
+  if (!lic) {
+    localStorage.removeItem(KEYS.LICENCIA);
+    return;
+  }
+  writeJson(KEYS.LICENCIA, lic);
+}
+

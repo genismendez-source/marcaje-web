@@ -14,6 +14,7 @@ import {
   normalizarCorreccionRemota,
   normalizarRegistroRemoto,
   nubeConfigurada,
+  obtenerLicenciaEmpresaNube,
   registrarPermisoEmpleadoNube,
   subirEventosRegistrosV3,
 } from './ace/cloud';
@@ -28,6 +29,7 @@ import {
   cargarEmpleados,
   cargarEmpresas,
   cargarFestivos,
+  cargarLicenciaActual,
   cargarModoEmpleado,
   cargarOCrearIdentidad,
   cargarPermisos,
@@ -42,6 +44,7 @@ import {
   guardarEmpleados,
   guardarEmpresas,
   guardarFestivos,
+  guardarLicenciaActual,
   guardarModoEmpleado,
   guardarPermisos,
   guardarRegistros,
@@ -64,6 +67,7 @@ import {
   type Empleado,
   type Empresa,
   type FestivoNube,
+  type LicenciaEmpresa,
   type ModoEmpleadoConfig,
   type PermisoNube,
   type RegistroV3,
@@ -115,6 +119,10 @@ export default function App() {
   const [permisos, setPermisos] = useState<PermisoNube[]>(() => cargarPermisos());
   const [adminsConfigurados, setAdminsConfigurados] = useState<AdminCredencialResumen[]>([]);
   const [auditoria, setAuditoria] = useState<AuditoriaNube[]>([]);
+  const [licenciaActual, setLicenciaActual] = useState<LicenciaEmpresa | null>(() =>
+    cargarLicenciaActual(),
+  );
+  const [licenciasPanel, setLicenciasPanel] = useState<LicenciaEmpresa[]>([]);
   const [cursors, setCursors] = useState<SyncCursors>(() => cargarSyncCursors());
 
   const [empleadoAutorizado, setEmpleadoAutorizado] = useState<string | null>(null);
@@ -239,6 +247,9 @@ export default function App() {
         guardarEmpleados({});
         setEmpresas([]);
         guardarEmpresas([]);
+        setLicenciaActual(null);
+        guardarLicenciaActual(null);
+        setLicenciasPanel([]);
         setCursors(resetCursors);
         guardarSyncCursors(resetCursors);
         setEmpleadoAutorizado(null);
@@ -293,6 +304,18 @@ export default function App() {
         guardarPermisos(mergedPermsPanel);
         setAdminsConfigurados(panel.admins_configurados);
         setAuditoria(panel.auditoria);
+        setLicenciasPanel(panel.licencias);
+        const curClave = cloudCfgRef.current.claveId.trim().toUpperCase();
+        const licMatch =
+          panel.licencias.find(
+            (l) =>
+              (sess.empresaAlcance && l.empresa === sess.empresaAlcance) ||
+              (curClave && l.empresa === curClave),
+          ) ?? null;
+        if (licMatch) {
+          setLicenciaActual(licMatch);
+          guardarLicenciaActual(licMatch);
+        }
 
         const regsNube = rawRegs
           .map(normalizarRegistroRemoto)
@@ -463,28 +486,38 @@ export default function App() {
           .filter((e) => !e.eliminada)
           .map((e) => e.codigo);
 
-        const [descReg, descCor, legReg, legCor, dispInfo, v4Info, permInfo] = await Promise.all([
-          descargarEventosV3(activeCfg, 'registros', desdeReg).catch(() => ({
-            filas: [] as Array<Record<string, unknown>>,
-            nuevoDesdeId: desdeReg,
-          })),
-          descargarEventosV3(activeCfg, 'correcciones', desdeCor).catch(() => ({
-            filas: [] as Array<Record<string, unknown>>,
-            nuevoDesdeId: desdeCor,
-          })),
-          usarDescargaCompleta
-            ? descargarEventosLegados(activeCfg, 'registros', 0, emprCodigos).catch(() => [])
-            : Promise.resolve([]),
-          usarDescargaCompleta
-            ? descargarEventosLegados(activeCfg, 'correcciones', 0, emprCodigos).catch(() => [])
-            : Promise.resolve([]),
-          listarDispositivosV3(activeCfg).catch(() => ({
-            dispositivos: cargarDispositivos(),
-            aprobados: cargarAprobados(),
-          })),
-          listarReglasYFestivosNube(activeCfg).catch(() => null),
-          listarConceptosYPermisosNube(activeCfg).catch(() => null),
-        ]);
+        const [descReg, descCor, legReg, legCor, dispInfo, v4Info, permInfo, licInfo] =
+          await Promise.all([
+            descargarEventosV3(activeCfg, 'registros', desdeReg).catch(() => ({
+              filas: [] as Array<Record<string, unknown>>,
+              nuevoDesdeId: desdeReg,
+            })),
+            descargarEventosV3(activeCfg, 'correcciones', desdeCor).catch(() => ({
+              filas: [] as Array<Record<string, unknown>>,
+              nuevoDesdeId: desdeCor,
+            })),
+            usarDescargaCompleta
+              ? descargarEventosLegados(activeCfg, 'registros', 0, emprCodigos).catch(() => [])
+              : Promise.resolve([]),
+            usarDescargaCompleta
+              ? descargarEventosLegados(activeCfg, 'correcciones', 0, emprCodigos).catch(() => [])
+              : Promise.resolve([]),
+            listarDispositivosV3(activeCfg).catch(() => ({
+              dispositivos: cargarDispositivos(),
+              aprobados: cargarAprobados(),
+            })),
+            listarReglasYFestivosNube(activeCfg).catch(() => null),
+            listarConceptosYPermisosNube(activeCfg).catch(() => null),
+            obtenerLicenciaEmpresaNube(
+              activeCfg,
+              esJefeCfg || esSuperCfg ? activeCfg.empresaActiva || undefined : undefined,
+            ).catch(() => null),
+          ]);
+
+        if (licInfo) {
+          setLicenciaActual(licInfo);
+          guardarLicenciaActual(licInfo);
+        }
 
         if (v4Info) {
           setFestivos(v4Info.festivos);
@@ -648,6 +681,8 @@ export default function App() {
         setPermisos(next);
       } else if (e.key === 'ace_movil_modo_empleado_v1') {
         setModoEmpleado(cargarModoEmpleado());
+      } else if (e.key === 'ace_movil_licencia_v4') {
+        setLicenciaActual(cargarLicenciaActual());
       }
     };
     window.addEventListener('storage', onStorage);
@@ -686,6 +721,36 @@ export default function App() {
       }
       if (!emp.activo) {
         return {ok: false, error: 'El empleado figura dado de baja.'};
+      }
+
+      const [empCodLic] = separarClaveEmpleado(empKey);
+      const licAplicable =
+        licenciaActual && (licenciaActual.empresa === empCodLic || licenciaActual.empresa === '__GLOBAL__')
+          ? licenciaActual
+          : licenciasPanel.find((l) => l.empresa === empCodLic) ?? null;
+
+      if (licAplicable) {
+        if (licAplicable.estado_efectivo === 'SUSPENDIDA' || !licAplicable.permitir_fichaje_web) {
+          return {
+            ok: false,
+            error:
+              licAplicable.mensaje ||
+              `Licencia ${licAplicable.estado_efectivo} para la empresa ${empCodLic}: el fichaje web/móvil está deshabilitado.`,
+          };
+        }
+        const tipoDisp = (dispositivoRemoto?.tipo || 'MOVIL').toUpperCase();
+        if (tipoDisp === 'ADMIN_WEB' && !licAplicable.permitir_web) {
+          return {
+            ok: false,
+            error: `El fichaje desde navegador web (ADMIN_WEB) no está habilitado en la licencia de la empresa ${empCodLic}.`,
+          };
+        }
+        if (tipoDisp !== 'ADMIN_WEB' && tipoDisp !== 'PC' && !licAplicable.permitir_movil) {
+          return {
+            ok: false,
+            error: `El fichaje desde móvil/PWA no está habilitado en la licencia de la empresa ${empCodLic}.`,
+          };
+        }
       }
 
       if (permisoOpciones) {
@@ -840,6 +905,9 @@ export default function App() {
       cloudCfg.claveId,
       cloudCfg.secreto,
       sincronizarNube,
+      licenciaActual,
+      licenciasPanel,
+      dispositivoRemoto?.tipo,
     ],
   );
 
@@ -978,6 +1046,8 @@ export default function App() {
             bloqueadoParaEmpleado={bloqueadoParaEmpleado}
             empleadoFijo={empleadoFijoActivo}
             dispositivoEnrolado={dispositivoEnrolado}
+            tipoDispositivoActual={dispositivoRemoto?.tipo}
+            licenciaActual={licenciaActual}
             pendientesSubir={pendientesSubir}
             ultimoErrorSubida={ultimoErrorSubida}
             sincronizando={sincronizando}
@@ -1033,6 +1103,8 @@ export default function App() {
             permisos={permisos}
             adminsConfigurados={adminsConfigurados}
             auditoria={auditoria}
+            licencias={licenciasPanel}
+            licenciaActual={licenciaActual}
             sincronizando={sincronizando}
             prefillCorreccion={prefillCorreccion}
             onClearPrefillCorreccion={() => setPrefillCorreccion(null)}
@@ -1041,6 +1113,7 @@ export default function App() {
               setAdminSession(null);
               setAdminsConfigurados([]);
               setAuditoria([]);
+              setLicenciasPanel([]);
               setPrefillCorreccion(null);
               setTab('fichar');
             }}

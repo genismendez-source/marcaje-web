@@ -111,7 +111,7 @@ export interface DispositivoNube {
   equipo_id: string;
   empresa?: string;
   clave_publica: string;
-  tipo: string; // 'PC' | 'MOVIL'
+  tipo: string; // 'PC' | 'MOVIL' | 'ADMIN_WEB'
   nombre?: string;
   revocado_en?: string | null;
 }
@@ -334,3 +334,25 @@ export interface IntegridadInforme {
   generadoUtc: string;
 }
 
+export type EstadoLicencia = 'PRUEBA' | 'ACTIVA' | 'GRACIA' | 'RESTRINGIDA' | 'SUSPENDIDA';
+
+export interface LicenciaEmpresa {
+  empresa: string;
+  estado_configurado: EstadoLicencia;
+  estado_efectivo: EstadoLicencia;
+  fecha_inicio: string; // YYYY-MM-DD
+  fecha_expira: string | null; // YYYY-MM-DD | null
+  dias_gracia: number;
+  dias_restantes: number | null;
+  max_empleados: number; // 0 = ilimitado
+  empleados_activos: number;
+  permitir_web: boolean;
+  permitir_movil: boolean;
+  permitir_auto_marcaje: boolean;
+  permitir_gestion: boolean;
+  permitir_fichaje_web: boolean;
+  titular: string;
+  nif: string;
+  notas: string;
+  mensaje: string;
+}

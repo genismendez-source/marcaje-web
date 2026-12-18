@@ -579,6 +579,81 @@ export async function registrarPermisoEmpleadoNube(
   return res?.permiso ? normalizarPermiso(res.permiso) : null;
 }
 
+export function normalizarLicenciaEmpresa(
+  r: Record<string, unknown>,
+): import('./types').LicenciaEmpresa {
+  const normEstado = (v: unknown): import('./types').EstadoLicencia => {
+    const s = String(v ?? 'PRUEBA').trim().toUpperCase();
+    if (s === 'ACTIVA' || s === 'GRACIA' || s === 'RESTRINGIDA' || s === 'SUSPENDIDA') {
+      return s;
+    }
+    return 'PRUEBA';
+  };
+  return {
+    empresa: String(r.empresa ?? '').trim().toUpperCase(),
+    estado_configurado: normEstado(r.estado_configurado),
+    estado_efectivo: normEstado(r.estado_efectivo),
+    fecha_inicio: String(r.fecha_inicio ?? '').trim(),
+    fecha_expira: r.fecha_expira ? String(r.fecha_expira).trim() : null,
+    dias_gracia: Number(r.dias_gracia ?? 15),
+    dias_restantes: r.dias_restantes != null ? Number(r.dias_restantes) : null,
+    max_empleados: Number(r.max_empleados ?? 0),
+    empleados_activos: Number(r.empleados_activos ?? 0),
+    permitir_web: r.permitir_web !== false,
+    permitir_movil: r.permitir_movil !== false,
+    permitir_auto_marcaje: r.permitir_auto_marcaje !== false,
+    permitir_gestion: r.permitir_gestion !== false,
+    permitir_fichaje_web: r.permitir_fichaje_web !== false,
+    titular: String(r.titular ?? '').trim(),
+    nif: String(r.nif ?? '').trim(),
+    notas: String(r.notas ?? '').trim(),
+    mensaje: String(r.mensaje ?? '').trim(),
+  };
+}
+
+export async function obtenerLicenciaEmpresaNube(
+  cfg: CloudConfig,
+  empresa?: string,
+): Promise<import('./types').LicenciaEmpresa | null> {
+  const res = await llamarRpc<Record<string, unknown> | null>(
+    cfg,
+    'ace_obtener_licencia_empresa',
+    empresa ? {p_empresa: empresa} : {},
+    12_000,
+  );
+  return res ? normalizarLicenciaEmpresa(res) : null;
+}
+
+export async function adminGuardarLicencia(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  licencia: {
+    empresa: string;
+    estado: import('./types').EstadoLicencia;
+    fecha_inicio?: string;
+    fecha_expira: string | null;
+    dias_gracia: number;
+    max_empleados: number;
+    permitir_web: boolean;
+    permitir_movil: boolean;
+    permitir_auto_marcaje: boolean;
+    titular: string;
+    nif: string;
+    notas: string;
+  },
+): Promise<import('./types').LicenciaEmpresa | null> {
+  const res = await llamarRpc<{ok?: boolean; licencia?: Record<string, unknown>}>(
+    cfg,
+    'ace_admin_guardar_licencia',
+    {
+      p_admin_clave: session.adminClave,
+      p_licencia: licencia,
+    },
+    15_000,
+  );
+  return res?.licencia ? normalizarLicenciaEmpresa(res.licencia) : null;
+}
+
 export interface PanelAdminNube {
   rol: import('./types').AdminRole;
   empresa_alcance: string | null;
@@ -591,6 +666,7 @@ export interface PanelAdminNube {
   permisos: import('./types').PermisoNube[];
   admins_configurados: import('./types').AdminCredencialResumen[];
   auditoria: import('./types').AuditoriaNube[];
+  licencias: import('./types').LicenciaEmpresa[];
 }
 
 export async function adminObtenerPanel(
@@ -610,6 +686,7 @@ export async function adminObtenerPanel(
     permisos?: Array<Record<string, unknown>>;
     admins_configurados?: import('./types').AdminCredencialResumen[];
     auditoria?: import('./types').AuditoriaNube[];
+    licencias?: Array<Record<string, unknown>>;
   }>(
     cfg,
     'ace_admin_obtener_panel',
@@ -643,6 +720,9 @@ export async function adminObtenerPanel(
       : [],
     admins_configurados: Array.isArray(res.admins_configurados) ? res.admins_configurados : [],
     auditoria: Array.isArray(res.auditoria) ? res.auditoria : [],
+    licencias: Array.isArray(res.licencias)
+      ? res.licencias.map(normalizarLicenciaEmpresa).filter((l) => l.empresa)
+      : [],
   };
 }
 

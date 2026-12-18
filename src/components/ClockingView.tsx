@@ -34,6 +34,7 @@ import type {
   CorreccionV3,
   Empleado,
   Empresa,
+  LicenciaEmpresa,
   PermisoNube,
   RegistroV3,
   TipoRegistro,
@@ -52,6 +53,8 @@ interface ClockingViewProps {
   bloqueadoParaEmpleado: boolean;
   empleadoFijo: string;
   dispositivoEnrolado: boolean;
+  tipoDispositivoActual?: string;
+  licenciaActual?: LicenciaEmpresa | null;
   pendientesSubir: number;
   ultimoErrorSubida: string;
   sincronizando: boolean;
@@ -85,6 +88,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   bloqueadoParaEmpleado,
   empleadoFijo,
   dispositivoEnrolado,
+  tipoDispositivoActual,
+  licenciaActual,
   pendientesSubir,
   ultimoErrorSubida,
   sincronizando,
@@ -316,6 +321,14 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       });
       return;
     }
+    if (bloqueadoPorLicencia) {
+      setFeedback({
+        tipo: 'error',
+        titulo: 'Fichaje restringido por licencia',
+        detalle: motivoBloqueoLicencia,
+      });
+      return;
+    }
     const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : validarAcceso();
     if (!acceso.ok) return;
 
@@ -355,6 +368,14 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
         tipo: 'aviso',
         titulo: 'Modo consulta (JEFE)',
         detalle: 'El perfil __JEFE__ es de solo lectura y no permite registrar fichajes.',
+      });
+      return;
+    }
+    if (bloqueadoPorLicencia) {
+      setFeedback({
+        tipo: 'error',
+        titulo: 'Fichaje restringido por licencia',
+        detalle: motivoBloqueoLicencia,
       });
       return;
     }
@@ -419,15 +440,61 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       (estadoActual.permisoActivo || estadoActual.ultimo?.origen === 'PERMISO_SALIDA'),
   );
 
-  const puedeEntrada = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'FUERA');
+  const licAplicable =
+    licenciaActual &&
+    (licenciaActual.empresa === empresaCodigoActual || licenciaActual.empresa === '__GLOBAL__')
+      ? licenciaActual
+      : null;
+  const tipoDispNorm = (tipoDispositivoActual || 'MOVIL').toUpperCase();
+  const bloqueadoPorCanalWeb = Boolean(
+    licAplicable && tipoDispNorm === 'ADMIN_WEB' && !licAplicable.permitir_web,
+  );
+  const bloqueadoPorCanalMovil = Boolean(
+    licAplicable &&
+      tipoDispNorm !== 'ADMIN_WEB' &&
+      tipoDispNorm !== 'PC' &&
+      !licAplicable.permitir_movil,
+  );
+  const bloqueadoPorLicencia = Boolean(
+    licAplicable &&
+      (licAplicable.estado_efectivo === 'SUSPENDIDA' ||
+        !licAplicable.permitir_fichaje_web ||
+        bloqueadoPorCanalWeb ||
+        bloqueadoPorCanalMovil),
+  );
+  const motivoBloqueoLicencia = !licAplicable
+    ? ''
+    : bloqueadoPorCanalWeb
+      ? `El fichaje desde navegador web (ADMIN_WEB) está deshabilitado en la licencia de ${empresaCodigoActual}.`
+      : bloqueadoPorCanalMovil
+        ? `El fichaje desde dispositivo móvil/PWA está deshabilitado en la licencia de ${empresaCodigoActual}.`
+        : licAplicable.mensaje ||
+          `Licencia ${licAplicable.estado_efectivo}: el fichaje web/móvil está deshabilitado para la empresa ${empresaCodigoActual}.`;
+
+  const mostrarAvisoLicencia = Boolean(
+    !bloqueadoPorLicencia &&
+      licAplicable &&
+      (licAplicable.estado_efectivo === 'GRACIA' ||
+        licAplicable.estado_efectivo === 'RESTRINGIDA' ||
+        (licAplicable.estado_efectivo === 'PRUEBA' &&
+          licAplicable.dias_restantes !== null &&
+          licAplicable.dias_restantes <= 7)),
+  );
+
+  const puedeEntrada =
+    !esModoJefe && !bloqueadoPorLicencia && (!datosDesbloqueados || estadoActual?.estado === 'FUERA');
   const puedeInicioPausa =
     !esModoJefe &&
+    !bloqueadoPorLicencia &&
     (!datosDesbloqueados ||
       (estadoActual?.estado === 'DENTRO' && !estadoActual.pausaCompletada));
-  const puedeFinPausa = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'PAUSA');
-  const puedeSalida = !esModoJefe && (!datosDesbloqueados || estadoActual?.estado === 'DENTRO');
+  const puedeFinPausa =
+    !esModoJefe && !bloqueadoPorLicencia && (!datosDesbloqueados || estadoActual?.estado === 'PAUSA');
+  const puedeSalida =
+    !esModoJefe && !bloqueadoPorLicencia && (!datosDesbloqueados || estadoActual?.estado === 'DENTRO');
   const puedePermisoSalida =
     !esModoJefe &&
+    !bloqueadoPorLicencia &&
     conceptosDisponibles.length > 0 &&
     (!datosDesbloqueados || estadoActual?.estado === 'DENTRO');
 
@@ -581,6 +648,32 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
             <p className="text-xs text-sky-800 mt-0.5">
               Este perfil es de solo lectura: los marcajes están deshabilitados, pero puedes consultar todas las jornadas en la pestaña Consultar.
             </p>
+          </div>
+        )}
+
+        {!esModoJefe && bloqueadoPorLicencia && licAplicable && (
+          <div className="mt-5 rounded-xl bg-rose-50 border border-rose-200 p-4 flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-rose-950">
+                Fichaje web/móvil bloqueado ({licAplicable.estado_efectivo})
+              </p>
+              <p className="text-xs text-rose-900 mt-0.5 break-words">{motivoBloqueoLicencia}</p>
+            </div>
+          </div>
+        )}
+
+        {!esModoJefe && mostrarAvisoLicencia && licAplicable && (
+          <div className="mt-5 rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-amber-950">
+                Aviso de licencia ({licAplicable.estado_efectivo})
+              </p>
+              <p className="text-xs text-amber-900 mt-0.5 break-words">
+                {licAplicable.mensaje}
+              </p>
+            </div>
           </div>
         )}
 

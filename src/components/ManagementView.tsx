@@ -1,11 +1,13 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  AlertTriangle,
   Bot,
   Building2,
   CalendarDays,
   Check,
   ClipboardCheck,
   Copy,
+  CreditCard,
   Download,
   Eye,
   EyeOff,
@@ -30,6 +32,7 @@ import {
   adminGuardarEmpleado,
   adminGuardarEmpresa,
   adminGuardarFestivos,
+  adminGuardarLicencia,
   adminGuardarPermiso,
   adminGuardarReglas,
   adminProcesarMarcajesAutomaticos,
@@ -63,10 +66,12 @@ import type {
   DispositivoNube,
   Empleado,
   Empresa,
+  EstadoLicencia,
   EstadoPermiso,
   FestivoNube,
   IdentidadDispositivo,
   IntegridadInforme,
+  LicenciaEmpresa,
   OrigenPermiso,
   PermisoNube,
   ReglaEmpresaNube,
@@ -77,6 +82,7 @@ import {TIPOS_VALIDOS} from '../ace/types';
 export type GestionSeccion =
   | 'empleados'
   | 'empresas'
+  | 'licencias'
   | 'correcciones'
   | 'permisos'
   | 'festivos'
@@ -99,6 +105,8 @@ interface ManagementViewProps {
   permisos: PermisoNube[];
   adminsConfigurados: AdminCredencialResumen[];
   auditoria: AuditoriaNube[];
+  licencias: LicenciaEmpresa[];
+  licenciaActual?: LicenciaEmpresa | null;
   sincronizando: boolean;
   prefillCorreccion?: {numEmpleado: string; refUuid?: string; registroId?: number | null} | null;
   onClearPrefillCorreccion?: () => void;
@@ -184,6 +192,8 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   permisos,
   adminsConfigurados,
   auditoria,
+  licencias,
+  licenciaActual,
   sincronizando,
   prefillCorreccion,
   onClearPrefillCorreccion,
@@ -210,6 +220,17 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     () => empresas.filter((e) => !e.eliminada).sort((a, b) => a.codigo.localeCompare(b.codigo)),
     [empresas],
   );
+
+  const licenciaEmpresaActual = useMemo(() => {
+    const cod = esSuper
+      ? empresaAlcanceEfectiva
+      : session.empresaAlcance || empresasActivas[0]?.codigo || '';
+    if (!cod) return null;
+    return (
+      licencias.find((l) => l.empresa === cod) ??
+      (licenciaActual && licenciaActual.empresa === cod ? licenciaActual : null)
+    );
+  }, [esSuper, empresaAlcanceEfectiva, session.empresaAlcance, empresasActivas, licencias, licenciaActual]);
 
   // ---------------- EMPLEADOS STATE ----------------
   const [busqEmp, setBusqEmp] = useState('');
@@ -298,6 +319,34 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     }
     const key = claveEmpleado(cod, local);
     const existente = empleados[key];
+
+    if (!esSuper && licenciaEmpresaActual && licenciaEmpresaActual.empresa === cod) {
+      if (!licenciaEmpresaActual.permitir_gestion) {
+        setAvisoGlobal({
+          tipo: 'error',
+          texto:
+            licenciaEmpresaActual.mensaje ||
+            `Licencia ${licenciaEmpresaActual.estado_efectivo}: la gestión de empleados está bloqueada para la empresa ${cod}.`,
+        });
+        return;
+      }
+      if (licenciaEmpresaActual.max_empleados > 0 && empActivo) {
+        const otrosActivos = Object.values(empleados).filter(
+          (e) =>
+            separarClaveEmpleado(e.num_empleado)[0] === cod &&
+            e.activo &&
+            e.num_empleado !== key,
+        ).length;
+        if (otrosActivos + 1 > licenciaEmpresaActual.max_empleados) {
+          setAvisoGlobal({
+            tipo: 'error',
+            texto: `Límite de empleados activos (${licenciaEmpresaActual.max_empleados}) alcanzado en la licencia de la empresa ${cod}. Contacta con soporte para ampliarla.`,
+          });
+          return;
+        }
+      }
+    }
+
     if (!existente && !empClaveNueva.trim()) {
       setAvisoGlobal({tipo: 'error', texto: 'Para dar de alta un empleado nuevo debes asignar su contraseña personal.'});
       return;
@@ -429,6 +478,116 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       setAvisoGlobal({tipo: 'ok', texto: `Contraseña de administración actualizada para ${target}.`});
     } catch (err) {
       setAvisoGlobal({tipo: 'error', texto: err instanceof Error ? err.message : 'No se pudo actualizar la contraseña.'});
+    } finally {
+      setOcupado(false);
+    }
+  };
+
+  // ---------------- LICENCIAS STATE (__SUPER__) ----------------
+  const hoyYmd = useMemo(() => dateKeyFromDate(new Date()), []);
+  const sumarDiasYmd = (dias: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() + dias);
+    return dateKeyFromDate(d);
+  };
+
+  const [licEmpresa, setLicEmpresa] = useState(
+    session.empresaAlcance || empresasActivas[0]?.codigo || '001',
+  );
+  const [licEstado, setLicEstado] = useState<EstadoLicencia>('PRUEBA');
+  const [licFechaInicio, setLicFechaInicio] = useState(hoyYmd);
+  const [licFechaExpira, setLicFechaExpira] = useState(() => sumarDiasYmd(30));
+  const [licDiasGracia, setLicDiasGracia] = useState('15');
+  const [licMaxEmpleados, setLicMaxEmpleados] = useState('0');
+  const [licPermitirWeb, setLicPermitirWeb] = useState(true);
+  const [licPermitirMovil, setLicPermitirMovil] = useState(true);
+  const [licPermitirAuto, setLicPermitirAuto] = useState(true);
+  const [licTitular, setLicTitular] = useState('');
+  const [licNif, setLicNif] = useState('');
+  const [licNotas, setLicNotas] = useState('');
+
+  const cargarLicenciaEnForm = (lic: LicenciaEmpresa) => {
+    setLicEmpresa(lic.empresa);
+    setLicEstado(lic.estado_configurado);
+    setLicFechaInicio(lic.fecha_inicio || hoyYmd);
+    setLicFechaExpira(lic.fecha_expira || '');
+    setLicDiasGracia(String(lic.dias_gracia ?? 15));
+    setLicMaxEmpleados(String(lic.max_empleados ?? 0));
+    setLicPermitirWeb(lic.permitir_web !== false);
+    setLicPermitirMovil(lic.permitir_movil !== false);
+    setLicPermitirAuto(lic.permitir_auto_marcaje !== false);
+    setLicTitular(lic.titular || '');
+    setLicNif(lic.nif || '');
+    setLicNotas(lic.notas || '');
+  };
+
+  const cargarLicenciaPorCodigo = (cod: string) => {
+    const norm = cod.trim().toUpperCase();
+    setLicEmpresa(norm);
+    const match = licencias.find((l) => l.empresa === norm);
+    if (match) {
+      cargarLicenciaEnForm(match);
+    } else {
+      setLicEstado('PRUEBA');
+      setLicFechaInicio(hoyYmd);
+      setLicFechaExpira(sumarDiasYmd(15));
+      setLicDiasGracia('15');
+      setLicMaxEmpleados('0');
+      setLicPermitirWeb(true);
+      setLicPermitirMovil(true);
+      setLicPermitirAuto(true);
+      setLicTitular('');
+      setLicNif('');
+      setLicNotas('');
+    }
+  };
+
+  useEffect(() => {
+    if (!esSuper || licencias.length === 0) return;
+    const match = licencias.find((l) => l.empresa === licEmpresa) ?? licencias[0];
+    if (match && !licTitular && !licNotas) {
+      cargarLicenciaEnForm(match);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [esSuper, licencias.length]);
+
+  const handleGuardarLicencia = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!esSuper) return;
+    setAvisoGlobal(null);
+    const cod = licEmpresa.trim().toUpperCase();
+    if (!cod || cod.startsWith('__')) {
+      setAvisoGlobal({tipo: 'error', texto: 'Selecciona una empresa válida para guardar su licencia.'});
+      return;
+    }
+    const graciaNum = Math.min(180, Math.max(0, Number(licDiasGracia) || 0));
+    const maxEmpNum = Math.max(0, Number(licMaxEmpleados) || 0);
+    setOcupado(true);
+    try {
+      await adminGuardarLicencia(cloudCfgAdmin, session, {
+        empresa: cod,
+        estado: licEstado,
+        fecha_inicio: licFechaInicio || hoyYmd,
+        fecha_expira: licFechaExpira.trim() ? licFechaExpira.trim() : null,
+        dias_gracia: graciaNum,
+        max_empleados: maxEmpNum,
+        permitir_web: licPermitirWeb,
+        permitir_movil: licPermitirMovil,
+        permitir_auto_marcaje: licPermitirAuto,
+        titular: licTitular.trim(),
+        nif: licNif.trim().toUpperCase(),
+        notas: licNotas.trim(),
+      });
+      await onRefrescarPanel();
+      setAvisoGlobal({
+        tipo: 'ok',
+        texto: `Licencia de empresa ${cod} actualizada (${licEstado}).`,
+      });
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: err instanceof Error ? err.message : 'No se pudo guardar la licencia.',
+      });
     } finally {
       setOcupado(false);
     }
@@ -658,11 +817,14 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
         equipo_id: identidad.equipo_id,
         empresa: empTarget,
         clave_publica: identidad.clave_publica_hex,
-        tipo: esSuper ? 'ADMIN_WEB' : 'MOVIL',
-        nombre: dispNombre.trim() || `Web Admin (${navigator.platform || 'Navegador'})`,
+        tipo: 'ADMIN_WEB',
+        nombre:
+          dispNombre.trim() ||
+          dispositivoActual?.nombre ||
+          `Web Admin (${navigator.platform || 'Navegador'})`,
       });
       await onRefrescarPanel();
-      setAvisoGlobal({tipo: 'ok', texto: `Este dispositivo quedó enrolado y autorizado para ${empTarget}.`});
+      setAvisoGlobal({tipo: 'ok', texto: `Este navegador quedó autorizado como ADMIN_WEB para ${empTarget}.`});
     } catch (err) {
       setAvisoGlobal({tipo: 'error', texto: err instanceof Error ? err.message : 'No se pudo enrolar el dispositivo.'});
     } finally {
@@ -1136,6 +1298,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   const seccionesNav: Array<{id: GestionSeccion; label: string; icon: typeof Users}> = [
     {id: 'empleados', label: 'Empleados', icon: Users},
     {id: 'empresas', label: esSuper ? 'Empresas' : 'Mi Empresa', icon: Building2},
+    ...(esSuper ? [{id: 'licencias' as const, label: 'Licencias', icon: CreditCard}] : []),
     {id: 'correcciones', label: 'Correcciones', icon: FileEdit},
     {
       id: 'permisos',
@@ -1185,6 +1348,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     setDispEmpresa(val);
                     setFestDestino(`__EMPRESA__:${val}`);
                     setEmprAdminTarget(val);
+                    cargarLicenciaPorCodigo(val);
                     if (!concEditId) setConcEmpresa(val);
                     const encontrada = empresasActivas.find((emp) => emp.codigo === val);
                     if (encontrada) cargarEmpresaEnForm(encontrada);
@@ -1234,6 +1398,45 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
             }`}
           >
             {avisoGlobal.texto}
+          </div>
+        )}
+
+        {!esSuper && licenciaEmpresaActual && (
+          <div
+            className={`mt-4 rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+              licenciaEmpresaActual.estado_efectivo === 'SUSPENDIDA'
+                ? 'bg-rose-50 border-rose-200 text-rose-950'
+                : licenciaEmpresaActual.estado_efectivo === 'GRACIA' ||
+                    licenciaEmpresaActual.estado_efectivo === 'RESTRINGIDA' ||
+                    (licenciaEmpresaActual.estado_efectivo === 'PRUEBA' &&
+                      licenciaEmpresaActual.dias_restantes !== null &&
+                      licenciaEmpresaActual.dias_restantes <= 7)
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 opacity-80" />
+              <div className="min-w-0">
+                <p className="font-bold">
+                  Licencia {licenciaEmpresaActual.estado_efectivo} · Empresa {licenciaEmpresaActual.empresa}
+                </p>
+                <p className="opacity-90 mt-0.5 break-words">{licenciaEmpresaActual.mensaje}</p>
+              </div>
+            </div>
+            <div className="text-[11px] font-medium tabular-nums sm:text-right shrink-0">
+              <p>
+                Empleados activos: {licenciaEmpresaActual.empleados_activos}
+                {licenciaEmpresaActual.max_empleados > 0
+                  ? ` / ${licenciaEmpresaActual.max_empleados}`
+                  : ' (ilimitado)'}
+              </p>
+              <p className="opacity-80">
+                Web: {licenciaEmpresaActual.permitir_web ? 'Sí' : 'No'} · Móvil:{' '}
+                {licenciaEmpresaActual.permitir_movil ? 'Sí' : 'No'} · Auto:{' '}
+                {licenciaEmpresaActual.permitir_auto_marcaje ? 'Sí' : 'No'}
+              </p>
+            </div>
           </div>
         )}
       </section>
@@ -1656,14 +1859,26 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                           Quitar logo
                         </button>
                       )}
-                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <label
+                        className={`flex items-center gap-2 text-xs ${
+                          esSuper ? 'text-slate-700 cursor-pointer' : 'text-slate-400 cursor-not-allowed'
+                        }`}
+                        title={
+                          esSuper
+                            ? undefined
+                            : 'Solo el Superusuario puede activar o suspender una empresa'
+                        }
+                      >
                         <input
                           type="checkbox"
                           checked={emprActiva}
+                          disabled={!esSuper}
                           onChange={(e) => setEmprActiva(e.target.checked)}
-                          className="w-4 h-4 accent-[#0F3D6E]"
+                          className="w-4 h-4 accent-[#0F3D6E] disabled:opacity-50"
                         />
-                        <span>Empresa activa</span>
+                        <span>
+                          Empresa activa {!esSuper ? '(controlado por Superusuario)' : ''}
+                        </span>
                       </label>
                       <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                         <input
@@ -1692,40 +1907,58 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                   <h3 className="text-sm font-bold text-slate-900">Empresas registradas</h3>
                 </div>
                 <div className="divide-y divide-slate-100">
-                  {empresasActivas.map((e) => (
-                    <div key={e.codigo} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {e.icono_png_b64 ? (
-                          <img
-                            src={`data:image/png;base64,${e.icono_png_b64}`}
-                            alt={e.nombre}
-                            className="w-10 h-10 rounded-lg border border-slate-200 object-contain p-1 shrink-0"
-                          />
-                        ) : (
-                          <div className="w-10 h-10 rounded-lg bg-slate-100 text-[#0F3D6E] font-mono text-xs font-bold flex items-center justify-center shrink-0">
-                            {e.codigo}
+                  {empresasActivas.map((e) => {
+                    const lic = licencias.find((l) => l.empresa === e.codigo);
+                    return (
+                      <div key={e.codigo} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {e.icono_png_b64 ? (
+                            <img
+                              src={`data:image/png;base64,${e.icono_png_b64}`}
+                              alt={e.nombre}
+                              className="w-10 h-10 rounded-lg border border-slate-200 object-contain p-1 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded-lg bg-slate-100 text-[#0F3D6E] font-mono text-xs font-bold flex items-center justify-center shrink-0">
+                              {e.codigo}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-slate-900 truncate">
+                              {e.codigo} · {e.nombre}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {e.activa ? 'Activa' : 'Inactiva'} · Marcaje auto:{' '}
+                              {e.marcaje_auto !== false ? 'Sí' : 'No'}
+                              {e.tolerancia_min ? ` · Tolerancia ${e.tolerancia_min} min` : ''}
+                              {lic ? ` · Licencia ${lic.estado_efectivo}` : ''}
+                            </p>
                           </div>
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-slate-900 truncate">
-                            {e.codigo} · {e.nombre}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {e.activa ? 'Activa' : 'Inactiva'} · Marcaje auto:{' '}
-                            {e.marcaje_auto !== false ? 'Sí' : 'No'}
-                            {e.tolerancia_min ? ` · Tolerancia ${e.tolerancia_min} min` : ''}
-                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {esSuper && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                cargarLicenciaPorCodigo(e.codigo);
+                                setSeccion('licencias');
+                              }}
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-[#0F3D6E] hover:bg-slate-50 cursor-pointer"
+                            >
+                              Licencia
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => cargarEmpresaEnForm(e)}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            Editar
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => cargarEmpresaEnForm(e)}
-                        className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
-                      >
-                        Editar
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </section>
 
@@ -1795,6 +2028,311 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     Administradores activos:{' '}
                     {adminsConfigurados.map((a) => `${a.rol} (${a.nombre_etiqueta || 'Admin'})`).join(' · ')}
                   </p>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* ---------------- 2B. LICENCIAS (__SUPER__) ---------------- */}
+          {seccion === 'licencias' && esSuper && (
+            <>
+              <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      Control de licencias y suscripciones Web / Móvil
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Control exclusivo de Superusuario sobre acceso web, móvil/PWA, auto-marcaje y límite de empleados activos (los PC Windows mantienen su licencia local).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLicEstado('PRUEBA');
+                        setLicFechaInicio(hoyYmd);
+                        setLicFechaExpira(sumarDiasYmd(15));
+                        setLicPermitirWeb(true);
+                        setLicPermitirMovil(true);
+                        setLicPermitirAuto(true);
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Prueba 15 días
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLicEstado('ACTIVA');
+                        setLicFechaInicio(hoyYmd);
+                        setLicFechaExpira(sumarDiasYmd(365));
+                        setLicPermitirWeb(true);
+                        setLicPermitirMovil(true);
+                        setLicPermitirAuto(true);
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+                    >
+                      Activar 1 año
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLicEstado('ACTIVA');
+                        setLicFechaInicio(hoyYmd);
+                        setLicFechaExpira('');
+                        setLicPermitirWeb(true);
+                        setLicPermitirMovil(true);
+                        setLicPermitirAuto(true);
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-sky-300 bg-sky-50 text-[11px] font-semibold text-sky-900 hover:bg-sky-100 cursor-pointer"
+                    >
+                      Activar perpetua
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLicEstado('SUSPENDIDA')}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-rose-300 bg-rose-50 text-[11px] font-semibold text-rose-900 hover:bg-rose-100 cursor-pointer"
+                    >
+                      Suspender
+                    </button>
+                  </div>
+                </div>
+
+                <form onSubmit={handleGuardarLicencia} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-4">
+                    <label htmlFor="lic-emp" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Empresa
+                    </label>
+                    <select
+                      id="lic-emp"
+                      value={licEmpresa}
+                      onChange={(e) => cargarLicenciaPorCodigo(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
+                    >
+                      {empresasActivas.map((e) => (
+                        <option key={e.codigo} value={e.codigo}>
+                          {e.codigo} - {e.nombre}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label htmlFor="lic-est" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Estado de suscripción
+                    </label>
+                    <select
+                      id="lic-est"
+                      value={licEstado}
+                      onChange={(e) => setLicEstado(e.target.value as EstadoLicencia)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold"
+                    >
+                      <option value="PRUEBA">PRUEBA (temporal)</option>
+                      <option value="ACTIVA">ACTIVA (pagada)</option>
+                      <option value="GRACIA">GRACIA (aviso cobro)</option>
+                      <option value="RESTRINGIDA">RESTRINGIDA (sin nuevas altas)</option>
+                      <option value="SUSPENDIDA">SUSPENDIDA (bloqueada)</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label htmlFor="lic-exp" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Caducidad (vacío = perpetua)
+                    </label>
+                    <input
+                      id="lic-exp"
+                      type="date"
+                      value={licFechaExpira}
+                      onChange={(e) => setLicFechaExpira(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label htmlFor="lic-gracia" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Días gracia
+                    </label>
+                    <input
+                      id="lic-gracia"
+                      type="number"
+                      min="0"
+                      max="180"
+                      value={licDiasGracia}
+                      onChange={(e) => setLicDiasGracia(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label htmlFor="lic-max" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Máx. empleados (0 = ilimitado)
+                    </label>
+                    <input
+                      id="lic-max"
+                      type="number"
+                      min="0"
+                      value={licMaxEmpleados}
+                      onChange={(e) => setLicMaxEmpleados(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm tabular-nums"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label htmlFor="lic-titular" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Titular / Razón social facturación
+                    </label>
+                    <input
+                      id="lic-titular"
+                      type="text"
+                      value={licTitular}
+                      onChange={(e) => setLicTitular(e.target.value)}
+                      placeholder="Empresa cliente S.L."
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label htmlFor="lic-nif" className="block text-xs font-semibold text-slate-700 mb-1">
+                      CIF / NIF
+                    </label>
+                    <input
+                      id="lic-nif"
+                      type="text"
+                      value={licNif}
+                      onChange={(e) => setLicNif(e.target.value)}
+                      placeholder="B12345678"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-12">
+                    <label htmlFor="lic-notas" className="block text-xs font-semibold text-slate-700 mb-1">
+                      Notas internas / referencia de pago
+                    </label>
+                    <input
+                      id="lic-notas"
+                      type="text"
+                      value={licNotas}
+                      onChange={(e) => setLicNotas(e.target.value)}
+                      placeholder="Ej. Transferencia anual recibida, factura 2026-014"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-12 flex flex-wrap items-center justify-between gap-4 pt-2">
+                    <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={licPermitirWeb}
+                          onChange={(e) => setLicPermitirWeb(e.target.checked)}
+                          className="w-4 h-4 accent-[#0F3D6E]"
+                        />
+                        <span>Permitir acceso/fichaje Web</span>
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={licPermitirMovil}
+                          onChange={(e) => setLicPermitirMovil(e.target.checked)}
+                          className="w-4 h-4 accent-[#0F3D6E]"
+                        />
+                        <span>Permitir App Móvil / PWA</span>
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={licPermitirAuto}
+                          onChange={(e) => setLicPermitirAuto(e.target.checked)}
+                          className="w-4 h-4 accent-[#0F3D6E]"
+                        />
+                        <span>Permitir marcaje automático nube</span>
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={ocupado}
+                      className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0F3D6E] text-white text-xs font-semibold hover:bg-[#0B2E54] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {ocupado ? 'Guardando…' : 'Guardar licencia'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="p-4 border-b border-slate-100">
+                  <h3 className="text-sm font-bold text-slate-900">Estado de licencias por empresa</h3>
+                </div>
+                {licencias.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500">
+                    No hay licencias cargadas. Ejecuta <code className="font-mono">supabase_admin_v4.sql</code> actualizado y pulsa «Recargar nube».
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 font-semibold text-slate-600">
+                          <th className="py-3 px-4">Empresa</th>
+                          <th className="py-3 px-3">Estado</th>
+                          <th className="py-3 px-3">Caducidad</th>
+                          <th className="py-3 px-3">Empleados</th>
+                          <th className="py-3 px-3">Canales</th>
+                          <th className="py-3 px-4 text-right">Acción</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 tabular-nums">
+                        {licencias.map((l) => (
+                          <tr key={l.empresa} className="hover:bg-slate-50/70">
+                            <td className="py-3 px-4">
+                              <span className="font-mono font-bold text-slate-900">{l.empresa}</span>
+                              {l.titular && (
+                                <p className="text-[11px] text-slate-500 truncate max-w-[180px]">
+                                  {l.titular} {l.nif ? `(${l.nif})` : ''}
+                                </p>
+                              )}
+                            </td>
+                            <td className="py-3 px-3">
+                              <span
+                                className={`font-bold ${
+                                  l.estado_efectivo === 'ACTIVA'
+                                    ? 'text-emerald-700'
+                                    : l.estado_efectivo === 'SUSPENDIDA'
+                                      ? 'text-rose-700'
+                                      : 'text-amber-700'
+                                }`}
+                              >
+                                {l.estado_efectivo}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 font-mono text-slate-700 whitespace-nowrap">
+                              {l.fecha_expira || 'Perpetua'}
+                              {l.dias_restantes !== null && (
+                                <span className="text-slate-500"> ({l.dias_restantes} d)</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-slate-700 whitespace-nowrap">
+                              {l.empleados_activos} / {l.max_empleados > 0 ? l.max_empleados : '∞'}
+                            </td>
+                            <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
+                              Web:{l.permitir_web ? 'Sí' : 'No'} · Móv:{l.permitir_movil ? 'Sí' : 'No'} · Auto:{l.permitir_auto_marcaje ? 'Sí' : 'No'}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => cargarLicenciaEnForm(l)}
+                                className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                              >
+                                Editar
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </section>
             </>
@@ -2716,14 +3254,14 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                       Aprueba o revoca terminales en <code className="font-mono">_ace_dispositivos</code> directamente desde la web.
                     </p>
                   </div>
-                  {!dispositivoActual && (
+                  {(!dispositivoActual || dispositivoActual.tipo !== 'ADMIN_WEB') && (
                     <button
                       type="button"
                       disabled={ocupado}
                       onClick={() => void handleEnrolarEste()}
                       className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
-                      Enrolar este dispositivo ahora
+                      {dispositivoActual ? 'Cambiar este navegador a ADMIN_WEB' : 'Enrolar este dispositivo ahora'}
                     </button>
                   )}
                 </div>

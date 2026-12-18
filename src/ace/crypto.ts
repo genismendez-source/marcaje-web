@@ -435,32 +435,47 @@ export function verificarCorreccionV3(
     if (!corr.equipo_id || !corr.seq || !corr.evento_uuid || !corr.firma || !corr.hash_evento) {
       return false;
     }
-    const extra = extraCorreccion({
-      fecha: corr.fecha,
-      hora: corr.hora,
-      nombre: corr.nombre_apellidos,
-      motivo: corr.motivo,
-      documento: corr.documento,
+    const verificarCon = (selladoUtc: string, extra: string): boolean => {
+      const canon = payloadCanonicoCorreccion({
+        equipo_id: corr.equipo_id!,
+        seq: corr.seq!,
+        evento_uuid: corr.evento_uuid!,
+        hash_anterior: corr.hash_anterior,
+        empleado: corr.num_empleado,
+        tipo: corr.tipo_registro || '',
+        accion: corr.accion,
+        ref_uuid: corr.ref_uuid ?? '',
+        momento_utc: corr.momento_utc || corr.timestamp_utc,
+        sellado_utc: selladoUtc,
+        extra,
+      });
+      const bytes = utf8ToBytes(canon);
+      const hashCalc = bytesToHex(sha256(bytes));
+      if (hashCalc !== corr.hash_evento) return false;
+      return ed.verify(hexToBytes(corr.firma!), bytes, hexToBytes(clavePublicaHex));
+    };
+
+    const extraWeb = extraCorreccion({
+      fecha: corr.fecha || '',
+      hora: corr.hora || '',
+      nombre: corr.nombre_apellidos || '',
+      motivo: corr.motivo || '',
+      documento: corr.documento || '',
       conforme: corr.conforme_trabajador ?? 0,
-      autor: corr.autor,
+      autor: corr.autor || '',
     });
-    const canon = payloadCanonicoCorreccion({
-      equipo_id: corr.equipo_id,
-      seq: corr.seq,
-      evento_uuid: corr.evento_uuid,
-      hash_anterior: corr.hash_anterior,
-      empleado: corr.num_empleado,
-      tipo: corr.tipo_registro,
-      accion: corr.accion,
-      ref_uuid: corr.ref_uuid ?? '',
-      momento_utc: corr.momento_utc || corr.timestamp_utc,
-      sellado_utc: corr.timestamp_sellado,
-      extra,
-    });
-    const bytes = utf8ToBytes(canon);
-    const hashCalc = bytesToHex(sha256(bytes));
-    if (hashCalc !== corr.hash_evento) return false;
-    return ed.verify(hexToBytes(corr.firma), bytes, hexToBytes(clavePublicaHex));
+    if (verificarCon(corr.timestamp_sellado, extraWeb)) return true;
+
+    const extraPc = JSON.stringify([
+      corr.nombre_apellidos || '',
+      corr.fecha || '',
+      corr.hora || '',
+      corr.motivo || '',
+      corr.documento || '',
+      corr.conforme_trabajador ?? 0,
+      corr.autor || '',
+    ]);
+    return verificarCon(corr.timestamp_utc, extraPc);
   } catch {
     return false;
   }
@@ -476,9 +491,13 @@ export function verificarIntegridadSistema(params: {
   const avisos: import('./types').IntegridadIncidencia[] = [];
 
   const pubPorEquipo = new Map<string, string>();
+  const tipoPorEquipo = new Map<string, string>();
   for (const d of params.dispositivos) {
     if (d.equipo_id && d.clave_publica) {
       pubPorEquipo.set(d.equipo_id, d.clave_publica);
+    }
+    if (d.equipo_id && d.tipo) {
+      tipoPorEquipo.set(d.equipo_id, d.tipo.trim().toUpperCase());
     }
   }
   if (params.identidadLocal) {
@@ -518,6 +537,7 @@ export function verificarIntegridadSistema(params: {
 
     for (const [eq, lista] of porEquipo.entries()) {
       const pub = pubPorEquipo.get(eq);
+      const tipoEq = tipoPorEquipo.get(eq);
       if (!pub) {
         avisos.push({
           gravedad: 'AVISO',
@@ -543,6 +563,13 @@ export function verificarIntegridadSistema(params: {
             gravedad: 'GRAVE',
             codigo: 'CADENA_ROTA',
             detalle: `${tabla} (${eq.slice(0, 8)}… seq #${seq}): hash_anterior no enlaza con el evento previo.`,
+          });
+        }
+        if (tabla === 'correcciones' && tipoEq && tipoEq !== 'PC' && tipoEq !== 'ADMIN_WEB') {
+          graves.push({
+            gravedad: 'GRAVE',
+            codigo: 'CORRECCION_NO_PERMITIDA',
+            detalle: `correcciones (${eq.slice(0, 8)}… seq #${seq}): dispositivo de tipo ${tipoEq} (no es PC ni ADMIN_WEB) no puede hacer correcciones.`,
           });
         }
         if (pub && ev.firma) {

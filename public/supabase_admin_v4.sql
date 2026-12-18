@@ -86,12 +86,29 @@ CREATE TABLE IF NOT EXISTS public._ace_permisos (
 
 CREATE INDEX IF NOT EXISTS ix_ace_permisos_emp_fecha ON public._ace_permisos (empresa, num_empleado, fecha);
 
+CREATE TABLE IF NOT EXISTS public._ace_licencias_empresa (
+  empresa TEXT PRIMARY KEY,
+  estado TEXT NOT NULL DEFAULT 'PRUEBA' CHECK (estado IN ('PRUEBA', 'ACTIVA', 'GRACIA', 'RESTRINGIDA', 'SUSPENDIDA')),
+  fecha_inicio DATE NOT NULL DEFAULT CURRENT_DATE,
+  fecha_expira DATE,
+  dias_gracia INTEGER NOT NULL DEFAULT 15,
+  max_empleados INTEGER NOT NULL DEFAULT 0,
+  permitir_web BOOLEAN NOT NULL DEFAULT true,
+  permitir_movil BOOLEAN NOT NULL DEFAULT true,
+  permitir_auto_marcaje BOOLEAN NOT NULL DEFAULT true,
+  titular TEXT NOT NULL DEFAULT '',
+  nif TEXT NOT NULL DEFAULT '',
+  notas TEXT NOT NULL DEFAULT '',
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 ALTER TABLE public._ace_admin_credenciales ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_festivos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_reglas_empresa ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_auditoria ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_conceptos_permiso ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public._ace_permisos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public._ace_licencias_empresa ENABLE ROW LEVEL SECURITY;
 
 -- Asegurar columnas modernas en empresas y empleados si hubiera un esquema previo
 ALTER TABLE public.empresas ADD COLUMN IF NOT EXISTS activa BOOLEAN NOT NULL DEFAULT true;
@@ -189,6 +206,23 @@ VALUES
   ('__GLOBAL__', 'ASUNTOS_PROPIOS', 'Asuntos propios (no retribuido)', 'DESCONTAR', true, false, true)
 ON CONFLICT (empresa, codigo) DO NOTHING;
 
+-- Sembrado inicial de licencias para empresas ya existentes (30 días de evaluación por defecto, editable por __SUPER__)
+INSERT INTO public._ace_licencias_empresa (empresa, estado, fecha_inicio, fecha_expira, dias_gracia, max_empleados, permitir_web, permitir_movil, permitir_auto_marcaje, titular)
+SELECT
+  e.codigo,
+  CASE WHEN COALESCE(e.eliminada, false) OR NOT COALESCE(e.activa, true) THEN 'SUSPENDIDA' ELSE 'PRUEBA' END,
+  CURRENT_DATE,
+  CURRENT_DATE + 30,
+  15,
+  0,
+  true,
+  true,
+  true,
+  COALESCE(e.nombre, '')
+FROM public.empresas e
+WHERE e.codigo IS NOT NULL AND left(e.codigo, 2) <> '__'
+ON CONFLICT (empresa) DO NOTHING;
+
 -- 3. Funciones internas de validación segura
 CREATE OR REPLACE FUNCTION public._ace_validar_empresa_nube(
   p_clave_id TEXT,
@@ -274,6 +308,193 @@ AS $$
 BEGIN
   INSERT INTO public._ace_auditoria (empresa, actor, accion, detalle)
   VALUES (COALESCE(NULLIF(btrim(p_empresa), ''), '__GLOBAL__'), btrim(p_actor), btrim(p_accion), COALESCE(p_detalle, ''));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._ace_evaluar_licencia_empresa(
+  p_empresa TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_emp TEXT := upper(btrim(COALESCE(p_empresa, '')));
+  v_hoy DATE := (now() AT TIME ZONE 'UTC')::DATE;
+  v_lic public._ace_licencias_empresa%ROWTYPE;
+  v_emp_row public.empresas%ROWTYPE;
+  v_has_lic BOOLEAN := false;
+  v_has_emp BOOLEAN := false;
+  v_estado_cfg TEXT := 'PRUEBA';
+  v_estado_eff TEXT := 'PRUEBA';
+  v_fecha_ini DATE := v_hoy;
+  v_fecha_exp DATE := v_hoy + 15;
+  v_dias_gracia INTEGER := 15;
+  v_max_emp INTEGER := 0;
+  v_activos INTEGER := 0;
+  v_perm_web BOOLEAN := true;
+  v_perm_movil BOOLEAN := true;
+  v_perm_auto BOOLEAN := true;
+  v_dias_rest INTEGER := NULL;
+  v_msg TEXT := '';
+  v_titular TEXT := '';
+  v_nif TEXT := '';
+  v_notas TEXT := '';
+BEGIN
+  IF v_emp = '' OR v_emp IN ('__GLOBAL__', '__SUPER__', '__JEFE__') THEN
+    RETURN jsonb_build_object(
+      'empresa', v_emp,
+      'estado_configurado', 'ACTIVA',
+      'estado_efectivo', 'ACTIVA',
+      'fecha_inicio', v_hoy::TEXT,
+      'fecha_expira', NULL,
+      'dias_gracia', 15,
+      'dias_restantes', NULL,
+      'max_empleados', 0,
+      'empleados_activos', 0,
+      'permitir_web', true,
+      'permitir_movil', true,
+      'permitir_auto_marcaje', true,
+      'permitir_gestion', true,
+      'permitir_fichaje_web', true,
+      'titular', 'Global',
+      'nif', '',
+      'notas', '',
+      'mensaje', 'Acceso global activo.'
+    );
+  END IF;
+
+  SELECT * INTO v_emp_row FROM public.empresas WHERE codigo = v_emp LIMIT 1;
+  v_has_emp := FOUND;
+
+  SELECT * INTO v_lic FROM public._ace_licencias_empresa WHERE empresa = v_emp LIMIT 1;
+  v_has_lic := FOUND;
+
+  SELECT COUNT(*)::INTEGER INTO v_activos
+  FROM public.empleados emp
+  WHERE emp.activo = true
+    AND upper(COALESCE(NULLIF(emp.empresa, ''), split_part(emp.num_empleado, '.', 1))) = v_emp;
+
+  IF v_has_lic THEN
+    v_estado_cfg := upper(COALESCE(v_lic.estado, 'PRUEBA'));
+    v_fecha_ini := COALESCE(v_lic.fecha_inicio, v_hoy);
+    v_fecha_exp := v_lic.fecha_expira;
+    v_dias_gracia := GREATEST(COALESCE(v_lic.dias_gracia, 15), 0);
+    v_max_emp := GREATEST(COALESCE(v_lic.max_empleados, 0), 0);
+    v_perm_web := COALESCE(v_lic.permitir_web, true);
+    v_perm_movil := COALESCE(v_lic.permitir_movil, true);
+    v_perm_auto := COALESCE(v_lic.permitir_auto_marcaje, true);
+    v_titular := COALESCE(NULLIF(v_lic.titular, ''), COALESCE(v_emp_row.nombre, ''));
+    v_nif := COALESCE(v_lic.nif, '');
+    v_notas := COALESCE(v_lic.notas, '');
+  ELSE
+    v_estado_cfg := 'PRUEBA';
+    v_fecha_ini := v_hoy;
+    v_fecha_exp := v_hoy + 15;
+    v_dias_gracia := 15;
+    v_max_emp := 0;
+    v_titular := COALESCE(v_emp_row.nombre, '');
+  END IF;
+
+  IF v_has_emp AND (COALESCE(v_emp_row.eliminada, false) OR NOT COALESCE(v_emp_row.activa, true)) THEN
+    v_estado_eff := 'SUSPENDIDA';
+    v_msg := 'Empresa desactivada o suspendida por el proveedor.';
+  ELSIF v_estado_cfg = 'SUSPENDIDA' THEN
+    v_estado_eff := 'SUSPENDIDA';
+    v_msg := 'Licencia suspendida. Contacte con el proveedor para reactivar el servicio.';
+  ELSIF v_estado_cfg = 'RESTRINGIDA' THEN
+    v_estado_eff := 'RESTRINGIDA';
+    v_dias_rest := 0;
+    v_msg := 'Licencia en modo restringido: altas y gestión bloqueadas hasta renovar.';
+  ELSIF v_estado_cfg = 'GRACIA' THEN
+    IF v_fecha_exp IS NOT NULL AND v_hoy > (v_fecha_exp + v_dias_gracia) THEN
+      v_estado_eff := 'RESTRINGIDA';
+      v_dias_rest := 0;
+      v_msg := 'Periodo de gracia expirado: gestión administrativa bloqueada hasta renovar licencia.';
+    ELSE
+      v_estado_eff := 'GRACIA';
+      v_dias_rest := CASE WHEN v_fecha_exp IS NOT NULL THEN GREATEST((v_fecha_exp + v_dias_gracia) - v_hoy, 0) ELSE v_dias_gracia END;
+      v_msg := 'Periodo de gracia (' || v_dias_rest || ' día(s) restantes para renovar licencia).';
+    END IF;
+  ELSIF v_estado_cfg IN ('ACTIVA', 'PRUEBA') THEN
+    IF v_estado_cfg = 'PRUEBA' AND v_fecha_exp IS NULL THEN
+      v_fecha_exp := v_fecha_ini + 15;
+    END IF;
+
+    IF v_fecha_exp IS NULL THEN
+      v_estado_eff := 'ACTIVA';
+      v_dias_rest := NULL;
+      v_msg := 'Licencia activa (perpetua).';
+    ELSIF v_hoy <= v_fecha_exp THEN
+      v_estado_eff := v_estado_cfg;
+      v_dias_rest := (v_fecha_exp - v_hoy);
+      IF v_estado_eff = 'PRUEBA' THEN
+        v_msg := 'Periodo de prueba: quedan ' || v_dias_rest || ' día(s) (hasta ' || to_char(v_fecha_exp, 'DD/MM/YYYY') || ').';
+      ELSE
+        v_msg := 'Licencia activa hasta ' || to_char(v_fecha_exp, 'DD/MM/YYYY') || '.';
+      END IF;
+    ELSIF v_hoy <= (v_fecha_exp + v_dias_gracia) THEN
+      v_estado_eff := 'GRACIA';
+      v_dias_rest := (v_fecha_exp + v_dias_gracia) - v_hoy;
+      v_msg := 'Licencia caducada el ' || to_char(v_fecha_exp, 'DD/MM/YYYY') || ' · Periodo de gracia: quedan ' || v_dias_rest || ' día(s).';
+    ELSE
+      v_estado_eff := 'RESTRINGIDA';
+      v_dias_rest := 0;
+      v_msg := 'Licencia caducada el ' || to_char(v_fecha_exp, 'DD/MM/YYYY') || ' · Gestión restringida hasta activar o renovar.';
+    END IF;
+  ELSE
+    v_estado_eff := 'SUSPENDIDA';
+    v_msg := 'Estado de licencia no válido.';
+  END IF;
+
+  RETURN jsonb_build_object(
+    'empresa', v_emp,
+    'estado_configurado', v_estado_cfg,
+    'estado_efectivo', v_estado_eff,
+    'fecha_inicio', v_fecha_ini::TEXT,
+    'fecha_expira', CASE WHEN v_fecha_exp IS NOT NULL THEN v_fecha_exp::TEXT ELSE NULL END,
+    'dias_gracia', v_dias_gracia,
+    'dias_restantes', v_dias_rest,
+    'max_empleados', v_max_emp,
+    'empleados_activos', v_activos,
+    'permitir_web', v_perm_web,
+    'permitir_movil', v_perm_movil,
+    'permitir_auto_marcaje', v_perm_auto,
+    'permitir_gestion', (v_estado_eff IN ('ACTIVA', 'PRUEBA') AND v_perm_web),
+    'permitir_fichaje_web', (v_estado_eff <> 'SUSPENDIDA' AND (v_perm_web OR v_perm_movil)),
+    'titular', v_titular,
+    'nif', v_nif,
+    'notas', v_notas,
+    'mensaje', v_msg
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._ace_exigir_gestion_licencia(
+  p_rol TEXT,
+  p_empresa TEXT
+) RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_lic JSONB;
+  v_emp TEXT := upper(btrim(COALESCE(p_empresa, '')));
+BEGIN
+  IF p_rol = '__SUPER__' OR v_emp = '' OR v_emp = '__GLOBAL__' THEN
+    RETURN;
+  END IF;
+
+  v_lic := public._ace_evaluar_licencia_empresa(v_emp);
+
+  IF NOT COALESCE((v_lic->>'permitir_web')::BOOLEAN, false) THEN
+    RAISE EXCEPTION 'La administración web no está habilitada en la licencia de la empresa %.', v_emp;
+  END IF;
+
+  IF COALESCE(v_lic->>'estado_efectivo', 'SUSPENDIDA') NOT IN ('ACTIVA', 'PRUEBA') THEN
+    RAISE EXCEPTION 'Operación bloqueada por licencia (%): %', (v_lic->>'estado_efectivo'), (v_lic->>'mensaje');
+  END IF;
 END;
 $$;
 
@@ -422,6 +643,111 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.ace_obtener_licencia_empresa(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_empresa TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_sec TEXT := btrim(COALESCE(p_secreto, ''));
+  v_emp TEXT := NULLIF(upper(btrim(COALESCE(p_empresa, ''))), '');
+BEGIN
+  IF v_cid = '__SUPER__' THEN
+    PERFORM 1 FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_secreto);
+    RETURN public._ace_evaluar_licencia_empresa(COALESCE(v_emp, '__GLOBAL__'));
+  END IF;
+
+  PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
+
+  IF v_cid = '__JEFE__' THEN
+    IF v_emp IS NOT NULL THEN
+      RETURN public._ace_evaluar_licencia_empresa(v_emp);
+    END IF;
+    RETURN public._ace_evaluar_licencia_empresa('__GLOBAL__');
+  END IF;
+
+  RETURN public._ace_evaluar_licencia_empresa(v_cid);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_guardar_licencia(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_licencia JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_emp TEXT := upper(btrim(COALESCE(p_licencia->>'empresa', '')));
+  v_est TEXT := upper(btrim(COALESCE(p_licencia->>'estado', 'ACTIVA')));
+  v_ini DATE := COALESCE(NULLIF(btrim(p_licencia->>'fecha_inicio'), '')::DATE, CURRENT_DATE);
+  v_exp DATE := NULLIF(btrim(p_licencia->>'fecha_expira'), '')::DATE;
+  v_gracia INTEGER := LEAST(GREATEST(COALESCE((p_licencia->>'dias_gracia')::INTEGER, 15), 0), 180);
+  v_max_emp INTEGER := GREATEST(COALESCE((p_licencia->>'max_empleados')::INTEGER, 0), 0);
+  v_web BOOLEAN := COALESCE((p_licencia->>'permitir_web')::BOOLEAN, true);
+  v_movil BOOLEAN := COALESCE((p_licencia->>'permitir_movil')::BOOLEAN, true);
+  v_auto BOOLEAN := COALESCE((p_licencia->>'permitir_auto_marcaje')::BOOLEAN, true);
+  v_titular TEXT := btrim(COALESCE(p_licencia->>'titular', ''));
+  v_nif TEXT := upper(btrim(COALESCE(p_licencia->>'nif', '')));
+  v_notas TEXT := btrim(COALESCE(p_licencia->>'notas', ''));
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    RAISE EXCEPTION 'Solo el Superusuario (__SUPER__) puede modificar licencias y suscripciones.';
+  END IF;
+
+  IF v_emp = '' OR left(v_emp, 2) = '__' THEN
+    RAISE EXCEPTION 'Código de empresa no válido para la licencia.';
+  END IF;
+  IF v_est NOT IN ('PRUEBA', 'ACTIVA', 'GRACIA', 'RESTRINGIDA', 'SUSPENDIDA') THEN
+    RAISE EXCEPTION 'Estado de licencia no válido: %.', v_est;
+  END IF;
+
+  INSERT INTO public._ace_licencias_empresa (
+    empresa, estado, fecha_inicio, fecha_expira, dias_gracia, max_empleados,
+    permitir_web, permitir_movil, permitir_auto_marcaje, titular, nif, notas, actualizado
+  )
+  VALUES (
+    v_emp, v_est, v_ini, v_exp, v_gracia, v_max_emp,
+    v_web, v_movil, v_auto, v_titular, v_nif, v_notas, now()
+  )
+  ON CONFLICT (empresa) DO UPDATE SET
+    estado = EXCLUDED.estado,
+    fecha_inicio = EXCLUDED.fecha_inicio,
+    fecha_expira = EXCLUDED.fecha_expira,
+    dias_gracia = EXCLUDED.dias_gracia,
+    max_empleados = EXCLUDED.max_empleados,
+    permitir_web = EXCLUDED.permitir_web,
+    permitir_movil = EXCLUDED.permitir_movil,
+    permitir_auto_marcaje = EXCLUDED.permitir_auto_marcaje,
+    titular = EXCLUDED.titular,
+    nif = EXCLUDED.nif,
+    notas = EXCLUDED.notas,
+    actualizado = now();
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    'SUPER',
+    'GUARDAR_LICENCIA',
+    'Estado=' || v_est || COALESCE(', Expira=' || v_exp::TEXT, ', Perpetua') || ', MaxEmp=' || v_max_emp || ', Web=' || v_web || ', Movil=' || v_movil
+  );
+
+  RETURN jsonb_build_object('ok', true, 'licencia', public._ace_evaluar_licencia_empresa(v_emp));
+END;
+$$;
+
 -- 5. Lectura unificada de datos para Panel de Gestión y sincronización ligera de reglas/festivos
 CREATE OR REPLACE FUNCTION public.ace_listar_reglas_y_festivos(
   p_clave_id TEXT,
@@ -533,6 +859,13 @@ BEGIN
         ORDER BY a.id DESC
         LIMIT 200
       ) t
+    ), '[]'::jsonb),
+    'licencias', COALESCE((
+      SELECT jsonb_agg(public._ace_evaluar_licencia_empresa(e.codigo) ORDER BY e.codigo)
+      FROM public.empresas e
+      WHERE COALESCE(e.eliminada, false) = false
+        AND left(e.codigo, 2) <> '__'
+        AND (v_emp IS NULL OR e.codigo = v_emp)
     ), '[]'::jsonb)
   );
 END;
@@ -637,18 +970,36 @@ BEGIN
     IF p_eliminada THEN
       RAISE EXCEPTION 'Solo el Superusuario puede eliminar una empresa.';
     END IF;
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_cod);
   END IF;
 
   INSERT INTO public.empresas (codigo, nombre, activa, icono_png_b64, actualizado, eliminada, marcaje_auto, tolerancia_min)
-  VALUES (v_cod, v_nom, COALESCE(p_activa, true), COALESCE(p_icono_png_b64, ''), v_now, COALESCE(p_eliminada, false), COALESCE(p_marcaje_auto, true), p_tolerancia_min)
+  VALUES (v_cod, v_nom, CASE WHEN v_rol = '__SUPER__' THEN COALESCE(p_activa, true) ELSE true END, COALESCE(p_icono_png_b64, ''), v_now, COALESCE(p_eliminada, false), COALESCE(p_marcaje_auto, true), p_tolerancia_min)
   ON CONFLICT (codigo) DO UPDATE SET
     nombre = CASE WHEN EXCLUDED.nombre <> '' THEN EXCLUDED.nombre ELSE empresas.nombre END,
-    activa = EXCLUDED.activa,
+    activa = CASE WHEN v_rol = '__SUPER__' THEN EXCLUDED.activa ELSE empresas.activa END,
     icono_png_b64 = EXCLUDED.icono_png_b64,
     actualizado = EXCLUDED.actualizado,
-    eliminada = EXCLUDED.eliminada,
+    eliminada = CASE WHEN v_rol = '__SUPER__' THEN EXCLUDED.eliminada ELSE empresas.eliminada END,
     marcaje_auto = EXCLUDED.marcaje_auto,
     tolerancia_min = EXCLUDED.tolerancia_min;
+
+  IF v_rol = '__SUPER__' THEN
+    INSERT INTO public._ace_licencias_empresa (empresa, estado, fecha_inicio, fecha_expira, dias_gracia, max_empleados, permitir_web, permitir_movil, permitir_auto_marcaje, titular)
+    VALUES (
+      v_cod,
+      CASE WHEN COALESCE(p_eliminada, false) OR NOT COALESCE(p_activa, true) THEN 'SUSPENDIDA' ELSE 'PRUEBA' END,
+      CURRENT_DATE,
+      CURRENT_DATE + 15,
+      15,
+      0,
+      true,
+      true,
+      true,
+      v_nom
+    )
+    ON CONFLICT (empresa) DO NOTHING;
+  END IF;
 
   PERFORM public._ace_registrar_auditoria_sql(
     v_cod,
@@ -690,6 +1041,9 @@ DECLARE
   v_now TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"');
   v_clave_actual TEXT;
   v_clave_final TEXT;
+  v_lic JSONB;
+  v_max_emp INTEGER := 0;
+  v_otros_activos INTEGER := 0;
 BEGIN
   SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
   FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
@@ -702,6 +1056,24 @@ BEGIN
   END IF;
   IF v_nom = '' THEN
     RAISE EXCEPTION 'El nombre y apellidos del empleado son obligatorios.';
+  END IF;
+
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp_cod);
+    IF COALESCE(p_activo, true) THEN
+      v_lic := public._ace_evaluar_licencia_empresa(v_emp_cod);
+      v_max_emp := COALESCE((v_lic->>'max_empleados')::INTEGER, 0);
+      IF v_max_emp > 0 THEN
+        SELECT COUNT(*)::INTEGER INTO v_otros_activos
+        FROM public.empleados emp
+        WHERE emp.activo = true
+          AND emp.num_empleado <> v_num
+          AND upper(COALESCE(NULLIF(emp.empresa, ''), split_part(emp.num_empleado, '.', 1))) = v_emp_cod;
+        IF v_otros_activos >= v_max_emp THEN
+          RAISE EXCEPTION 'Límite de licencia alcanzado: la empresa % permite un máximo de % empleado(s) activo(s).', v_emp_cod, v_max_emp;
+        END IF;
+      END IF;
+    END IF;
   END IF;
 
   SELECT clave INTO v_clave_actual FROM public.empleados WHERE num_empleado = v_num;
@@ -771,6 +1143,9 @@ BEGIN
   END IF;
   IF v_rol <> '__SUPER__' AND v_emp_cod <> v_alc THEN
     RAISE EXCEPTION 'No tienes permiso para corregir marcajes de la empresa %.', v_emp_cod;
+  END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp_cod);
   END IF;
   IF v_accion NOT IN ('ALTA', 'MODIFICAR', 'ANULAR') THEN
     RAISE EXCEPTION 'Acción de corrección no válida: %.', v_accion;
@@ -856,6 +1231,7 @@ DECLARE
   v_emp TEXT := upper(btrim(COALESCE(p_empresa, '')));
   v_pub TEXT := lower(btrim(COALESCE(p_clave_publica, '')));
   v_tipo TEXT := upper(btrim(COALESCE(p_tipo, 'MOVIL')));
+  v_lic JSONB;
 BEGIN
   SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
   FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
@@ -868,6 +1244,13 @@ BEGIN
   END IF;
   IF v_emp = '' THEN
     RAISE EXCEPTION 'Indica el código de empresa para el dispositivo.';
+  END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp);
+    v_lic := public._ace_evaluar_licencia_empresa(v_emp);
+    IF v_tipo = 'MOVIL' AND NOT COALESCE((v_lic->>'permitir_movil')::BOOLEAN, false) THEN
+      RAISE EXCEPTION 'La licencia de la empresa % no incluye dispositivos móviles.', v_emp;
+    END IF;
   END IF;
 
   INSERT INTO public._ace_dispositivos (equipo_id, empresa, clave_publica, tipo, nombre, revocado_en)
@@ -916,6 +1299,9 @@ BEGIN
   END IF;
   IF v_rol <> '__SUPER__' AND upper(v_emp_disp) <> v_alc THEN
     RAISE EXCEPTION 'No tienes permiso para gestionar dispositivos de la empresa %.', v_emp_disp;
+  END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, upper(v_emp_disp));
   END IF;
 
   UPDATE public._ace_dispositivos
@@ -968,6 +1354,9 @@ BEGIN
   IF v_rol <> '__SUPER__' AND v_emp <> v_alc THEN
     RAISE EXCEPTION 'No puedes editar festivos de otra empresa.';
   END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp);
+  END IF;
 
   FOREACH v_f IN ARRAY COALESCE(p_fechas, ARRAY[]::TEXT[])
   LOOP
@@ -1019,6 +1408,9 @@ BEGIN
   IF v_rol <> '__SUPER__' AND upper(v_emp) <> v_alc THEN
     RAISE EXCEPTION 'No tienes permiso para borrar festivos de otra empresa.';
   END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, upper(v_emp));
+  END IF;
 
   DELETE FROM public._ace_festivos WHERE num_empleado = p_num_empleado AND fecha = p_fecha;
 
@@ -1059,6 +1451,7 @@ BEGIN
 
   IF v_rol <> '__SUPER__' THEN
     v_emp := v_alc;
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp);
   END IF;
 
   INSERT INTO public._ace_reglas_empresa (
@@ -1136,6 +1529,8 @@ DECLARE
   v_hash TEXT;
   v_solo_salida BOOLEAN;
   v_cod_emp TEXT;
+  v_lic JSONB;
+  v_lic_estado TEXT;
 BEGIN
   FOR v_emp IN
     SELECT e.*, COALESCE(c.activa, true) AS emp_activa, COALESCE(c.eliminada, false) AS emp_elim,
@@ -1149,6 +1544,12 @@ BEGIN
       AND (p_empresa_filtro IS NULL OR COALESCE(NULLIF(e.empresa, ''), split_part(e.num_empleado, '.', 1)) = p_empresa_filtro)
   LOOP
     v_cod_emp := COALESCE(NULLIF(v_emp.empresa, ''), split_part(v_emp.num_empleado, '.', 1));
+
+    v_lic := public._ace_evaluar_licencia_empresa(v_cod_emp);
+    v_lic_estado := COALESCE(v_lic->>'estado_efectivo', 'SUSPENDIDA');
+    IF v_lic_estado = 'SUSPENDIDA' OR NOT COALESCE((v_lic->>'permitir_auto_marcaje')::BOOLEAN, true) THEN
+      CONTINUE;
+    END IF;
 
     -- Cargar regla de empresa o fallback global con valores seguros por defecto
     SELECT r.auto_marcaje_activo, r.auto_marcaje_tolerancia_min, r.auto_marcaje_dias, r.zona_horaria
@@ -1174,7 +1575,7 @@ BEGIN
     v_ahora_local := (now() AT TIME ZONE v_tz);
     v_hoy := v_ahora_local::DATE;
     v_tol := make_interval(mins => LEAST(GREATEST(COALESCE(v_emp.emp_tol, v_regla_tol, 15), 1), 240));
-    v_solo_salida := NOT COALESCE(v_emp.emp_activa, true);
+    v_solo_salida := (NOT COALESCE(v_emp.emp_activa, true)) OR (v_lic_estado = 'RESTRINGIDA');
 
     -- Revisar franjas de ayer y de hoy
     FOR v_dia IN SELECT d::DATE FROM generate_series(v_hoy - 1, v_hoy, interval '1 day') AS d
@@ -1451,6 +1852,7 @@ BEGIN
 
   IF v_rol <> '__SUPER__' THEN
     v_emp := v_alc;
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp);
   END IF;
 
   v_res := public._ace_ejecutar_auto_marcaje_interno(v_emp);
@@ -1537,12 +1939,18 @@ DECLARE
   v_estado TEXT;
   v_aprobado_por TEXT := '';
   v_pre_id UUID;
+  v_lic JSONB;
 BEGIN
   IF v_cid = '' OR v_cid IN ('__JEFE__', '__SUPER__') THEN
     RAISE EXCEPTION 'Solo las credenciales de empresa permiten registrar permisos desde el terminal.';
   END IF;
 
   PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
+
+  v_lic := public._ace_evaluar_licencia_empresa(v_cid);
+  IF NOT COALESCE((v_lic->>'permitir_fichaje_web')::BOOLEAN, false) THEN
+    RAISE EXCEPTION 'Licencia %: %', COALESCE(v_lic->>'estado_efectivo', 'SUSPENDIDA'), COALESCE(v_lic->>'mensaje', 'Acceso web/móvil deshabilitado.');
+  END IF;
 
   IF v_num = '' OR v_emp_cod <> v_cid THEN
     RAISE EXCEPTION 'El empleado % no pertenece a la empresa %.', v_num, v_cid;
@@ -1743,6 +2151,7 @@ BEGIN
 
   IF v_rol <> '__SUPER__' THEN
     v_emp := v_alc;
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp);
   ELSIF v_emp = '' THEN
     v_emp := '__GLOBAL__';
   END IF;
@@ -1841,6 +2250,9 @@ BEGIN
   IF v_rol <> '__SUPER__' AND v_row.empresa <> v_alc THEN
     RAISE EXCEPTION 'Solo el Superusuario puede eliminar conceptos globales o de otra empresa.';
   END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_alc);
+  END IF;
 
   DELETE FROM public._ace_conceptos_permiso WHERE id = p_id;
 
@@ -1895,6 +2307,9 @@ BEGIN
   END IF;
   IF v_rol <> '__SUPER__' AND v_emp_cod <> v_alc THEN
     RAISE EXCEPTION 'No tienes permiso para gestionar permisos de la empresa %.', v_emp_cod;
+  END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_emp_cod);
   END IF;
   IF v_fecha !~ '^\d{2}/\d{2}/\d{4}$' OR v_hora_ini !~ '^\d{2}:\d{2}(:\d{2})?$' THEN
     RAISE EXCEPTION 'Fecha u hora de inicio no válida.';
@@ -2019,6 +2434,9 @@ BEGIN
   IF v_rol <> '__SUPER__' AND v_row.empresa <> v_alc THEN
     RAISE EXCEPTION 'No tienes permiso para resolver solicitudes de otra empresa.';
   END IF;
+  IF v_rol <> '__SUPER__' THEN
+    PERFORM public._ace_exigir_gestion_licencia(v_rol, v_row.empresa);
+  END IF;
 
   IF p_concepto_id IS NOT NULL THEN
     SELECT * INTO v_conc
@@ -2053,16 +2471,112 @@ BEGIN
 END;
 $$;
 
+-- Triggers de protección en servidor para fichajes Web/Móvil y correcciones v3
+CREATE OR REPLACE FUNCTION public._ace_trg_validar_licencia_registro()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tipo TEXT;
+  v_emp_disp TEXT;
+  v_emp TEXT;
+  v_lic JSONB;
+BEGIN
+  IF COALESCE(NEW.hash_ver, 0) <> 3 OR btrim(COALESCE(NEW.equipo_id, '')) = '' THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT upper(COALESCE(d.tipo, '')), upper(COALESCE(d.empresa, ''))
+  INTO v_tipo, v_emp_disp
+  FROM public._ace_dispositivos d
+  WHERE d.equipo_id = NEW.equipo_id
+  LIMIT 1;
+
+  -- Los terminales Windows PC usan su propio sistema de licencia local Ed25519
+  IF NOT FOUND OR v_tipo = 'PC' THEN
+    RETURN NEW;
+  END IF;
+
+  v_emp := COALESCE(NULLIF(v_emp_disp, ''), upper(split_part(COALESCE(NEW.num_empleado, ''), '.', 1)));
+  IF v_emp = '' THEN
+    RETURN NEW;
+  END IF;
+
+  v_lic := public._ace_evaluar_licencia_empresa(v_emp);
+
+  IF COALESCE(v_lic->>'estado_efectivo', 'SUSPENDIDA') = 'SUSPENDIDA' THEN
+    RAISE EXCEPTION 'Licencia suspendida para la empresa %: no se admiten fichajes web/móvil.', v_emp;
+  END IF;
+
+  IF v_tipo = 'MOVIL' AND NOT COALESCE((v_lic->>'permitir_movil')::BOOLEAN, false) THEN
+    RAISE EXCEPTION 'El fichaje desde móvil/PWA no está habilitado en la licencia de la empresa %.', v_emp;
+  END IF;
+
+  IF v_tipo = 'ADMIN_WEB' AND NOT COALESCE((v_lic->>'permitir_web')::BOOLEAN, false) THEN
+    RAISE EXCEPTION 'El acceso web no está habilitado en la licencia de la empresa %.', v_emp;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_ace_validar_licencia_registro ON public.registros;
+CREATE TRIGGER trg_ace_validar_licencia_registro
+  BEFORE INSERT ON public.registros
+  FOR EACH ROW
+  EXECUTE FUNCTION public._ace_trg_validar_licencia_registro();
+
+CREATE OR REPLACE FUNCTION public._ace_trg_validar_licencia_correccion()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tipo TEXT;
+BEGIN
+  IF COALESCE(NEW.hash_ver, 0) <> 3 OR btrim(COALESCE(NEW.equipo_id, '')) = '' THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT upper(COALESCE(d.tipo, ''))
+  INTO v_tipo
+  FROM public._ace_dispositivos d
+  WHERE d.equipo_id = NEW.equipo_id
+  LIMIT 1;
+
+  IF FOUND AND v_tipo = 'MOVIL' THEN
+    RAISE EXCEPTION 'CORRECCION_NO_PERMITIDA: Un dispositivo MOVIL no puede crear correcciones.';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_ace_validar_licencia_correccion ON public.correcciones;
+CREATE TRIGGER trg_ace_validar_licencia_correccion
+  BEFORE INSERT ON public.correcciones
+  FOR EACH ROW
+  EXECUTE FUNCTION public._ace_trg_validar_licencia_correccion();
+
 -- Permisos de ejecución para el cliente anon de la PWA
 REVOKE ALL ON FUNCTION public._ace_validar_empresa_nube(TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ace_resolver_admin(TEXT, TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ace_registrar_auditoria_sql(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ace_ejecutar_auto_marcaje_interno(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_evaluar_licencia_empresa(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_exigir_gestion_licencia(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_trg_validar_licencia_registro() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._ace_trg_validar_licencia_correccion() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.ace_admin_estado_acceso(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_bootstrap_empresa(TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_verificar(TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_credencial_empresa(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_obtener_licencia_empresa(TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_licencia(TEXT, TEXT, TEXT, JSONB) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_listar_reglas_y_festivos(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_listar_conceptos_y_permisos(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_registrar_permiso_empleado(TEXT, TEXT, JSONB) TO anon, authenticated;
