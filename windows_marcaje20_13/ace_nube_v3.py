@@ -154,6 +154,25 @@ def _insertar_correccion(conn, c: dict):
     return cur.lastrowid if cur.rowcount == 1 else None
 
 
+def refrescar_dispositivos(nube, conn: sqlite3.Connection) -> bool:
+    """Actualiza solo nube_v3_dispositivos y nube_v3_aprobados desde Supabase."""
+    preparar(conn)
+    if nube is None or not getattr(nube, "activo", False):
+        return False
+    info = nube._rpc("ace_v3_listar_dispositivos", {}, timeout=15.0) or {}
+    conn.execute("DELETE FROM nube_v3_dispositivos")
+    for d in info.get("dispositivos", []):
+        tipo_norm = str(d.get("tipo") or "PC").strip().upper() or "PC"
+        conn.execute("INSERT OR REPLACE INTO nube_v3_dispositivos VALUES (?,?,?,?,?,?)",
+                     (d["equipo_id"], d.get("empresa"), d["clave_publica"], tipo_norm,
+                      d.get("nombre", ""), d.get("revocado_en")))
+    conn.execute("DELETE FROM nube_v3_aprobados")
+    for u in info.get("aprobados", []):
+        conn.execute("INSERT OR IGNORE INTO nube_v3_aprobados VALUES (?)", (u,))
+    conn.commit()
+    return True
+
+
 def descargar(nube, conn: sqlite3.Connection, equipo_propio: str = "",
               al_insertar: Optional[Callable[[str, int, str, str], None]] = None) -> Dict[str, int]:
     """Baja los eventos v3 nuevos de todos los dispositivos de la empresa. Devuelve el numero de filas
@@ -187,16 +206,7 @@ def descargar(nube, conn: sqlite3.Connection, equipo_propio: str = "",
                     al_insertar(*n)
             if len(lote) < LOTE_BAJADA:
                 break
-    info = nube._rpc("ace_v3_listar_dispositivos", {}, timeout=20.0) or {}
-    conn.execute("DELETE FROM nube_v3_dispositivos")
-    for d in info.get("dispositivos", []):
-        conn.execute("INSERT OR REPLACE INTO nube_v3_dispositivos VALUES (?,?,?,?,?,?)",
-                     (d["equipo_id"], d.get("empresa"), d["clave_publica"], d.get("tipo", "PC"),
-                      d.get("nombre", ""), d.get("revocado_en")))
-    conn.execute("DELETE FROM nube_v3_aprobados")
-    for u in info.get("aprobados", []):
-        conn.execute("INSERT OR IGNORE INTO nube_v3_aprobados VALUES (?)", (u,))
-    conn.commit()
+    refrescar_dispositivos(nube, conn)
     return recibidas
 
 
@@ -208,7 +218,8 @@ def verificar(conn: sqlite3.Connection, equipo_propio: str, clave_publica_propia
     preparar(conn)
     disp: Dict[str, ai.Dispositivo] = {}
     for r in conn.execute("SELECT equipo_id, empresa, clave_publica, tipo, revocado_en FROM nube_v3_dispositivos"):
-        disp[r[0]] = ai.Dispositivo(r[0], bytes.fromhex(r[2]), r[3] or "PC", r[1] or "", _utc(r[4]))
+        tipo_norm = str(r[3] or "PC").strip().upper() or "PC"
+        disp[r[0]] = ai.Dispositivo(r[0], bytes.fromhex(r[2]), tipo_norm, r[1] or "", _utc(r[4]))
     if equipo_propio and equipo_propio not in disp:
         disp[equipo_propio] = ai.Dispositivo(equipo_propio, bytes.fromhex(clave_publica_propia_hex))
     recibidos = {r[0]: _utc(r[1]) for r in conn.execute("SELECT evento_uuid, recibido_utc FROM nube_v3_recibidos")}

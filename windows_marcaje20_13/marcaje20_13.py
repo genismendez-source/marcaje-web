@@ -3809,6 +3809,11 @@ def verificar_integridad():
                 aprobados_vivo = nube_ace.listar_aprobados(empresa=emp_filtro)
             with closing(abrir_bd()) as conn3:
                 if _nube_v3 is not None:
+                    if nube_ace is not None and getattr(nube_ace, "activo", False) and hasattr(_nube_v3, "refrescar_dispositivos"):
+                        try:
+                            _nube_v3.refrescar_dispositivos(nube_ace, conn3)
+                        except Exception as e_ref:
+                            log.debug("No se pudo refrescar lista de dispositivos antes de verificar: %s", e_ref)
                     inc3 = _nube_v3.verificar(
                         conn3, ident.equipo_id, ident.clave_publica_hex, datetime.datetime.now(datetime.timezone.utc))
                     if aprobados_vivo:

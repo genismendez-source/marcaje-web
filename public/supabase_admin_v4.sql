@@ -2541,14 +2541,14 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  SELECT upper(COALESCE(d.tipo, ''))
+  SELECT upper(btrim(COALESCE(d.tipo, '')))
   INTO v_tipo
   FROM public._ace_dispositivos d
   WHERE d.equipo_id = NEW.equipo_id
   LIMIT 1;
 
-  IF FOUND AND v_tipo = 'MOVIL' THEN
-    RAISE EXCEPTION 'CORRECCION_NO_PERMITIDA: Un dispositivo MOVIL no puede crear correcciones.';
+  IF FOUND AND v_tipo NOT IN ('PC', 'ADMIN_WEB') THEN
+    RAISE EXCEPTION 'CORRECCION_NO_PERMITIDA: El dispositivo (%) no es PC ni ADMIN_WEB y no puede crear correcciones.', COALESCE(NULLIF(v_tipo, ''), 'SIN_TIPO');
   END IF;
 
   RETURN NEW;

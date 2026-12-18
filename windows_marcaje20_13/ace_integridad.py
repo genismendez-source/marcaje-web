@@ -159,7 +159,7 @@ def clasificar_recepcion(e: Evento, d: Optional[Dispositivo],
         return "PENDIENTE_ENROLAMIENTO"
     if calcular_hash(e) != e.hash_evento or not firma_valida(e, d):
         return "RECHAZADO"
-    if e.tabla == "correcciones" and (d.tipo or "").upper() not in TIPOS_CORRECCION_PERMITIDOS:
+    if e.tabla == "correcciones" and (d.tipo or "").strip().upper() not in TIPOS_CORRECCION_PERMITIDOS:
         return "RECHAZADO"
     recibido = recibido_utc or e.recibido_utc
     if (d.revocado_en and recibido and recibido >= d.revocado_en
@@ -233,7 +233,7 @@ def verificar_cadena(eventos: Iterable[Evento], dispositivos: Dict[str, Disposit
                 inc.append(Incidencia("REVISION_RETRASO", AVISO,
                     f"{equipo}/{tabla} seq {seq}: recibido con mas de 30 dias de retraso.",
                     e.evento_uuid))
-            if tabla == "correcciones" and (disp.tipo or "").upper() not in TIPOS_CORRECCION_PERMITIDOS:
+            if tabla == "correcciones" and (disp.tipo or "").strip().upper() not in TIPOS_CORRECCION_PERMITIDOS:
                 inc.append(Incidencia("CORRECCION_NO_PERMITIDA", GRAVE,
                     f"{equipo} no es un PC ni ADMIN_WEB y no puede hacer correcciones.", e.evento_uuid))
             if (disp.revocado_en and e.recibido_utc and e.recibido_utc >= disp.revocado_en

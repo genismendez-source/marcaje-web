@@ -658,6 +658,14 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   const handleGuardarCorreccion = async (ev: React.FormEvent) => {
     ev.preventDefault();
     setAvisoGlobal(null);
+    const tipoDispActual = (dispositivoActual?.tipo || '').trim().toUpperCase();
+    if (dispositivoActual && tipoDispActual !== 'PC' && tipoDispActual !== 'ADMIN_WEB') {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: `Este navegador está registrado como ${tipoDispActual} y no puede crear correcciones. Ve a Gestión → Dispositivos y pulsa «Pasar a ADMIN_WEB» antes de corregir.`,
+      });
+      return;
+    }
     const empObj = empleados[corrEmp];
     if (!empObj) {
       setAvisoGlobal({tipo: 'error', texto: 'Selecciona un empleado válido.'});
@@ -869,6 +877,29 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       await onRefrescarPanel();
     } catch (err) {
       setAvisoGlobal({tipo: 'error', texto: err instanceof Error ? err.message : 'No se pudo cambiar el estado del dispositivo.'});
+    } finally {
+      setOcupado(false);
+    }
+  };
+
+  const handleCambiarTipoDisp = async (d: DispositivoNube, nuevoTipo: 'ADMIN_WEB' | 'MOVIL') => {
+    setOcupado(true);
+    setAvisoGlobal(null);
+    try {
+      await adminGuardarDispositivo(cloudCfgAdmin, session, {
+        equipo_id: d.equipo_id,
+        empresa: d.empresa || session.empresaAlcance || empresasActivas[0]?.codigo || '001',
+        clave_publica: d.clave_publica,
+        tipo: nuevoTipo,
+        nombre: d.nombre || (nuevoTipo === 'ADMIN_WEB' ? 'Web Admin' : 'Móvil / Tablet ACE'),
+      });
+      await onRefrescarPanel();
+      setAvisoGlobal({
+        tipo: 'ok',
+        texto: `Dispositivo ${d.equipo_id.slice(0, 8)}… actualizado a ${nuevoTipo}.`,
+      });
+    } catch (err) {
+      setAvisoGlobal({tipo: 'error', texto: err instanceof Error ? err.message : 'No se pudo actualizar el tipo de dispositivo.'});
     } finally {
       setOcupado(false);
     }
@@ -1225,6 +1256,102 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   // ---------------- AUDITORIA / INTEGRIDAD / BACKUP ----------------
   const [informeIntegridad, setInformeIntegridad] = useState<IntegridadInforme | null>(null);
   const [sqlCopiado, setSqlCopiado] = useState(false);
+  const [sqlPartes, setSqlPartes] = useState<string[]>([]);
+  const [sqlPartesCargando, setSqlPartesCargando] = useState(false);
+  const [sqlPartesError, setSqlPartesError] = useState('');
+  const [sqlParteCopiada, setSqlParteCopiada] = useState<number | null>(null);
+
+  const compactarBloqueSql = (bloque: string): string =>
+    bloque
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('--'))
+      .join('\n');
+
+  const dividirSqlEnPartes = (sql: string, maxChars = 11_500): string[] => {
+    const lineas = sql.split('\n');
+    const sentencias: string[] = [];
+    let buf: string[] = [];
+    let enBloqueDolar = false;
+    for (let i = 0; i < lineas.length; i += 1) {
+      const linea = lineas[i];
+      buf.push(linea);
+      const soloCodigo = linea.split('--')[0];
+      const marcasDolar = soloCodigo.match(/\$\$/g);
+      if (marcasDolar && marcasDolar.length % 2 === 1) {
+        enBloqueDolar = !enBloqueDolar;
+      }
+      if (!enBloqueDolar && soloCodigo.trim().endsWith(';')) {
+        const compacta = compactarBloqueSql(buf.join('\n'));
+        if (compacta) sentencias.push(compacta);
+        buf = [];
+      }
+    }
+    if (buf.length > 0) {
+      const compacta = compactarBloqueSql(buf.join('\n'));
+      if (compacta) sentencias.push(compacta);
+    }
+    const partes: string[] = [];
+    let actual = '';
+    for (const st of sentencias) {
+      const sep = actual ? '\n\n' : '';
+      if (actual && actual.length + sep.length + st.length > maxChars) {
+        partes.push(actual);
+        actual = st;
+      } else {
+        actual += sep + st;
+      }
+    }
+    if (actual.trim()) {
+      partes.push(actual);
+    }
+    return partes;
+  };
+
+  const fetchSqlTexto = async (): Promise<string> => {
+    const candidatos = [
+      `${import.meta.env.BASE_URL}supabase_admin_v4.sql`,
+      './supabase_admin_v4.sql',
+      '/supabase_admin_v4.sql',
+    ];
+    for (const url of candidatos) {
+      try {
+        const resp = await fetch(url, {cache: 'no-store'});
+        if (!resp.ok) continue;
+        const txt = await resp.text();
+        if (txt && txt.includes('CREATE TABLE') && !txt.trimStart().startsWith('<!')) {
+          return txt;
+        }
+      } catch {
+        // probar siguiente ruta
+      }
+    }
+    throw new Error('No se pudo cargar supabase_admin_v4.sql.');
+  };
+
+  const cargarSqlPartes = async (): Promise<string[]> => {
+    setSqlPartesCargando(true);
+    setSqlPartesError('');
+    try {
+      const text = await fetchSqlTexto();
+      const partes = dividirSqlEnPartes(text);
+      setSqlPartes(partes);
+      return partes;
+    } catch (err) {
+      setSqlPartesError(
+        err instanceof Error ? err.message : 'No se pudo cargar supabase_admin_v4.sql.',
+      );
+      return [];
+    } finally {
+      setSqlPartesCargando(false);
+    }
+  };
+
+  useEffect(() => {
+    if (seccion !== 'auditoria' || sqlPartes.length > 0) return;
+    void cargarSqlPartes();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seccion]);
 
   const handleEjecutarIntegridad = () => {
     const inf = verificarIntegridadSistema({
@@ -1273,8 +1400,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
 
   const handleCopiarSql = async () => {
     try {
-      const resp = await fetch('./supabase_admin_v4.sql', {cache: 'no-store'});
-      const text = await resp.text();
+      const text = await fetchSqlTexto();
       await navigator.clipboard.writeText(text);
       setSqlCopiado(true);
       window.setTimeout(() => setSqlCopiado(false), 2500);
@@ -1283,16 +1409,61 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     }
   };
 
+  const copiarTextoSeguro = async (texto: string): Promise<void> => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(texto);
+        return;
+      } catch {
+        // continuar con fallback textarea
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = texto;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (!ok) {
+      throw new Error('No se pudo copiar al portapapeles.');
+    }
+  };
+
+  const handleCopiarParteSql = async (indice: number) => {
+    try {
+      const partes = sqlPartes.length > 0 ? sqlPartes : await cargarSqlPartes();
+      const bloque = partes[indice];
+      if (!bloque) return;
+      await copiarTextoSeguro(bloque);
+      setSqlParteCopiada(indice);
+      setAvisoGlobal({
+        tipo: 'ok',
+        texto: `Parte ${indice + 1} de ${partes.length} copiada (${Math.round(bloque.length / 1000)} KB). Borra el editor de Supabase, pega y pulsa Run.`,
+      });
+      window.setTimeout(() => {
+        setSqlParteCopiada((prev) => (prev === indice ? null : prev));
+      }, 3000);
+    } catch {
+      setAvisoGlobal({tipo: 'error', texto: 'No se pudo copiar esa parte del SQL.'});
+    }
+  };
+
   const handleDescargarSql = async () => {
-    const resp = await fetch('./supabase_admin_v4.sql', {cache: 'no-store'});
-    const text = await resp.text();
-    const blob = new Blob([text], {type: 'text/sql;charset=utf-8;'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'supabase_admin_v4.sql';
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const text = await fetchSqlTexto();
+      const blob = new Blob([text], {type: 'text/sql;charset=utf-8;'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'supabase_admin_v4.sql';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setAvisoGlobal({tipo: 'error', texto: 'No se pudo descargar supabase_admin_v4.sql.'});
+    }
   };
 
   const seccionesNav: Array<{id: GestionSeccion; label: string; icon: typeof Users}> = [
@@ -3362,10 +3533,30 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                           </p>
                           <p className="font-mono text-slate-500 truncate mt-0.5">{d.equipo_id}</p>
                         </div>
-                        <div className="flex items-center gap-3 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <span className={d.revocado_en ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
                             {d.revocado_en ? 'Revocado' : 'Autorizado'}
                           </span>
+                          {!d.revocado_en && d.tipo.toUpperCase() === 'MOVIL' && (
+                            <button
+                              type="button"
+                              disabled={ocupado}
+                              onClick={() => void handleCambiarTipoDisp(d, 'ADMIN_WEB')}
+                              className="min-h-[36px] px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer whitespace-nowrap"
+                            >
+                              Pasar a ADMIN_WEB
+                            </button>
+                          )}
+                          {!d.revocado_en && d.tipo.toUpperCase() === 'ADMIN_WEB' && (
+                            <button
+                              type="button"
+                              disabled={ocupado}
+                              onClick={() => void handleCambiarTipoDisp(d, 'MOVIL')}
+                              className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                            >
+                              Pasar a MOVIL
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={ocupado}
@@ -3564,6 +3755,50 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     <Download className="w-4 h-4" />
                     <span>Descargar .sql</span>
                   </button>
+                </div>
+
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
+                  <p className="text-xs font-semibold text-slate-800">
+                    Copiar SQL por partes pequeñas (≤ 11 KB, para tableta / móvil — ejecutar en orden y limpiar el editor antes de pegar la siguiente):
+                  </p>
+                  {sqlPartesCargando && (
+                    <p className="text-xs text-slate-500">Preparando partes del archivo SQL…</p>
+                  )}
+                  {sqlPartesError && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-rose-700">
+                      <span>{sqlPartesError}</span>
+                      <button
+                        type="button"
+                        onClick={() => void cargarSqlPartes()}
+                        className="underline font-semibold cursor-pointer"
+                      >
+                        Reintentar
+                      </button>
+                    </div>
+                  )}
+                  {sqlPartes.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {sqlPartes.map((bloque, idx) => (
+                        <button
+                          key={`sql-parte-${idx}`}
+                          type="button"
+                          onClick={() => void handleCopiarParteSql(idx)}
+                          className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer whitespace-nowrap"
+                        >
+                          {sqlParteCopiada === idx ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-700" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5 text-slate-500" />
+                          )}
+                          <span>
+                            {sqlParteCopiada === idx
+                              ? `Parte ${idx + 1} copiada`
+                              : `Parte ${idx + 1}/${sqlPartes.length} (${Math.round(bloque.length / 1000)} KB)`}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {informeIntegridad && (
