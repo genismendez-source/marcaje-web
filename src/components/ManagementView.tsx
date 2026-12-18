@@ -35,9 +35,11 @@ import {
   adminGuardarLicencia,
   adminGuardarPermiso,
   adminGuardarReglas,
+  adminListarHistorialEquipos,
   adminProcesarMarcajesAutomaticos,
   adminResolverPermiso,
   adminRevocarDispositivo,
+  type HistorialEquipoNube,
 } from '../ace/cloud';
 import {
   crearCorreccionFirmadaV3,
@@ -497,6 +499,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   const [licEstado, setLicEstado] = useState<EstadoLicencia>('PRUEBA');
   const [licFechaInicio, setLicFechaInicio] = useState(hoyYmd);
   const [licFechaExpira, setLicFechaExpira] = useState(() => sumarDiasYmd(30));
+  const [licPerpetua, setLicPerpetua] = useState(false);
   const [licDiasGracia, setLicDiasGracia] = useState('15');
   const [licMaxEmpleados, setLicMaxEmpleados] = useState('0');
   const [licPermitirWeb, setLicPermitirWeb] = useState(true);
@@ -505,12 +508,17 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   const [licTitular, setLicTitular] = useState('');
   const [licNif, setLicNif] = useState('');
   const [licNotas, setLicNotas] = useState('');
+  const [historialEquipos, setHistorialEquipos] = useState<HistorialEquipoNube[]>([]);
+  const [historialConsultado, setHistorialConsultado] = useState(false);
+  const [cargandoHistorial, setCargandoHistorial] = useState(false);
 
   const cargarLicenciaEnForm = (lic: LicenciaEmpresa) => {
     setLicEmpresa(lic.empresa);
     setLicEstado(lic.estado_configurado);
     setLicFechaInicio(lic.fecha_inicio || hoyYmd);
-    setLicFechaExpira(lic.fecha_expira || '');
+    const esPerp = !lic.fecha_expira;
+    setLicPerpetua(esPerp);
+    setLicFechaExpira(esPerp ? '' : lic.fecha_expira || '');
     setLicDiasGracia(String(lic.dias_gracia ?? 15));
     setLicMaxEmpleados(String(lic.max_empleados ?? 0));
     setLicPermitirWeb(lic.permitir_web !== false);
@@ -530,6 +538,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     } else {
       setLicEstado('PRUEBA');
       setLicFechaInicio(hoyYmd);
+      setLicPerpetua(false);
       setLicFechaExpira(sumarDiasYmd(15));
       setLicDiasGracia('15');
       setLicMaxEmpleados('0');
@@ -540,6 +549,103 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       setLicNif('');
       setLicNotas('');
     }
+  };
+
+  const parseCaducidadWindows = (
+    raw: string,
+  ): {perpetua: boolean; fechaYmd: string; esValida: boolean} => {
+    const t = raw.trim().toUpperCase();
+    if (!t) return {perpetua: false, fechaYmd: '', esValida: false};
+    if (t.includes('PERPET') || t.includes('PERMANEN') || t.includes('ILIMIT')) {
+      return {perpetua: true, fechaYmd: '', esValida: true};
+    }
+    const iso = t.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+    if (iso) {
+      return {perpetua: false, fechaYmd: `${iso[1]}-${iso[2]}-${iso[3]}`, esValida: true};
+    }
+    const es = t.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+    if (es) {
+      return {perpetua: false, fechaYmd: `${es[3]}-${es[2]}-${es[1]}`, esValida: true};
+    }
+    return {perpetua: false, fechaYmd: '', esValida: false};
+  };
+
+  const handleConsultarHistorialWindows = async () => {
+    if (!esSuper) return;
+    setAvisoGlobal(null);
+    setCargandoHistorial(true);
+    try {
+      const res = await adminListarHistorialEquipos(cloudCfgAdmin, session, 150);
+      setHistorialConsultado(true);
+      if (!res.existeTabla) {
+        setHistorialEquipos([]);
+        setAvisoGlobal({
+          tipo: 'error',
+          texto: 'La tabla historial_equipos no existe en Supabase.',
+        });
+        return;
+      }
+      // Agrupar por equipo_uuid conservando la fila más reciente (orden DESC desde SQL).
+      const vistos = new Map<string, HistorialEquipoNube>();
+      for (const item of res.equipos) {
+        const key = item.equipo_uuid || item.id;
+        if (!key || vistos.has(key)) continue;
+        vistos.set(key, item);
+      }
+      const unicos = Array.from(vistos.values());
+      setHistorialEquipos(unicos);
+      setAvisoGlobal({
+        tipo: 'ok',
+        texto:
+          unicos.length > 0
+            ? `Se encontraron ${unicos.length} equipo(s) Windows en historial_equipos.`
+            : 'No hay registros en historial_equipos todavía.',
+      });
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo consultar historial_equipos en Supabase.',
+      });
+    } finally {
+      setCargandoHistorial(false);
+    }
+  };
+
+  const aplicarVencimientoDesdeHistorial = (item: HistorialEquipoNube) => {
+    const parsed = parseCaducidadWindows(item.caducidad_licencia);
+    if (!parsed.esValida) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: `El valor «${item.caducidad_licencia || 'vacío'}» del equipo ${item.equipo_uuid} no contiene una fecha ni licencia perpetua reconocible.`,
+      });
+      return;
+    }
+    if (item.empresa && empresasActivas.some((e) => e.codigo === item.empresa)) {
+      setLicEmpresa(item.empresa);
+    }
+    setLicEstado('ACTIVA');
+    setLicFechaInicio(hoyYmd);
+    setLicPerpetua(parsed.perpetua);
+    setLicFechaExpira(parsed.perpetua ? '' : parsed.fechaYmd);
+    if (item.max_empleados > 0) setLicMaxEmpleados(String(item.max_empleados));
+    if (item.titular) setLicTitular(item.titular);
+    setLicPermitirWeb(true);
+    setLicPermitirMovil(true);
+    setLicPermitirAuto(true);
+    setLicNotas((prev) =>
+      prev.trim()
+        ? prev
+        : `Importada de Windows (${item.equipo_uuid}): ${item.caducidad_licencia}`,
+    );
+    setAvisoGlobal({
+      tipo: 'ok',
+      texto: parsed.perpetua
+        ? `Copiada licencia PERPETUA desde ${item.equipo_uuid}. Pulsa «Guardar licencia» para aplicarla.`
+        : `Copiado vencimiento ${parsed.fechaYmd} desde ${item.equipo_uuid}. Pulsa «Guardar licencia» para aplicarlo.`,
+    });
   };
 
   useEffect(() => {
@@ -568,7 +674,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
         empresa: cod,
         estado: licEstado,
         fecha_inicio: licFechaInicio || hoyYmd,
-        fecha_expira: licFechaExpira.trim() ? licFechaExpira.trim() : null,
+        fecha_expira: licPerpetua || !licFechaExpira.trim() ? null : licFechaExpira.trim(),
         dias_gracia: graciaNum,
         max_empleados: maxEmpNum,
         permitir_web: licPermitirWeb,
@@ -581,7 +687,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       await onRefrescarPanel();
       setAvisoGlobal({
         tipo: 'ok',
-        texto: `Licencia de empresa ${cod} actualizada (${licEstado}).`,
+        texto: `Licencia de empresa ${cod} actualizada (${licEstado}${licPerpetua ? ' · Perpetua' : ''}).`,
       });
     } catch (err) {
       setAvisoGlobal({
@@ -2220,9 +2326,19 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                   <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
+                      onClick={() => void handleConsultarHistorialWindows()}
+                      disabled={cargandoHistorial}
+                      className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${cargandoHistorial ? 'animate-spin' : ''}`} />
+                      <span>{cargandoHistorial ? 'Consultando…' : 'Consultar historial Windows'}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setLicEstado('PRUEBA');
                         setLicFechaInicio(hoyYmd);
+                        setLicPerpetua(false);
                         setLicFechaExpira(sumarDiasYmd(15));
                         setLicPermitirWeb(true);
                         setLicPermitirMovil(true);
@@ -2237,6 +2353,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                       onClick={() => {
                         setLicEstado('ACTIVA');
                         setLicFechaInicio(hoyYmd);
+                        setLicPerpetua(false);
                         setLicFechaExpira(sumarDiasYmd(365));
                         setLicPermitirWeb(true);
                         setLicPermitirMovil(true);
@@ -2251,6 +2368,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                       onClick={() => {
                         setLicEstado('ACTIVA');
                         setLicFechaInicio(hoyYmd);
+                        setLicPerpetua(true);
                         setLicFechaExpira('');
                         setLicPermitirWeb(true);
                         setLicPermitirMovil(true);
@@ -2269,6 +2387,62 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {historialConsultado && (
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
+                    <p className="text-xs font-semibold text-slate-800">
+                      Equipos Windows detectados en <code className="font-mono">historial_equipos</code> (pulsa «Copiar vencimiento» para la empresa {licEmpresa}):
+                    </p>
+                    {historialEquipos.length === 0 ? (
+                      <p className="text-xs text-slate-500">No se encontraron equipos con licencia en la tabla.</p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                              <th className="py-1.5 pr-3">Equipo UUID</th>
+                              <th className="py-1.5 pr-3">Empresa</th>
+                              <th className="py-1.5 pr-3">Versión</th>
+                              <th className="py-1.5 pr-3">Caducidad Windows</th>
+                              <th className="py-1.5 text-right">Acción</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70">
+                            {historialEquipos.map((item) => {
+                              const parsed = parseCaducidadWindows(item.caducidad_licencia);
+                              return (
+                                <tr key={`${item.equipo_uuid}-${item.id}`}>
+                                  <td className="py-2 pr-3 font-mono text-slate-800 whitespace-nowrap">
+                                    {item.equipo_uuid || '—'}
+                                  </td>
+                                  <td className="py-2 pr-3 font-mono text-slate-700 whitespace-nowrap">
+                                    {item.empresa || 'Sin asignar'}
+                                  </td>
+                                  <td className="py-2 pr-3 text-slate-600 whitespace-nowrap">
+                                    {item.version_ace || '—'}
+                                  </td>
+                                  <td className="py-2 pr-3 font-mono text-slate-800 whitespace-nowrap">
+                                    {item.caducidad_licencia || 'Sin dato'}
+                                  </td>
+                                  <td className="py-2 text-right whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      disabled={!parsed.esValida}
+                                      onClick={() => aplicarVencimientoDesdeHistorial(item)}
+                                      className="min-h-[32px] px-2.5 py-1 rounded-lg border border-indigo-300 bg-white text-[11px] font-semibold text-indigo-800 hover:bg-indigo-50 disabled:opacity-40 cursor-pointer"
+                                    >
+                                      Copiar vencimiento
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <form onSubmit={handleGuardarLicencia} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                   <div className="sm:col-span-4">
@@ -2308,16 +2482,41 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                   </div>
 
                   <div className="sm:col-span-3">
-                    <label htmlFor="lic-exp" className="block text-xs font-semibold text-slate-700 mb-1">
-                      Caducidad (vacío = perpetua)
-                    </label>
-                    <input
-                      id="lic-exp"
-                      type="date"
-                      value={licFechaExpira}
-                      onChange={(e) => setLicFechaExpira(e.target.value)}
-                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
-                    />
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label htmlFor="lic-exp" className="block text-xs font-semibold text-slate-700">
+                        Caducidad
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-sky-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={licPerpetua}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setLicPerpetua(checked);
+                            if (checked) {
+                              setLicFechaExpira('');
+                            } else if (!licFechaExpira) {
+                              setLicFechaExpira(sumarDiasYmd(365));
+                            }
+                          }}
+                          className="w-3.5 h-3.5 accent-[#0F3D6E]"
+                        />
+                        <span>Perpetua</span>
+                      </label>
+                    </div>
+                    {licPerpetua ? (
+                      <div className="w-full min-h-[42px] rounded-xl border border-sky-200 bg-sky-50 px-3 flex items-center text-xs font-semibold text-sky-900">
+                        Sin caducidad (Perpetua)
+                      </div>
+                    ) : (
+                      <input
+                        id="lic-exp"
+                        type="date"
+                        value={licFechaExpira}
+                        onChange={(e) => setLicFechaExpira(e.target.value)}
+                        className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-sm"
+                      />
+                    )}
                   </div>
 
                   <div className="sm:col-span-2">
@@ -3755,6 +3954,14 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     <Download className="w-4 h-4" />
                     <span>Descargar .sql</span>
                   </button>
+                  <a
+                    href={`${import.meta.env.BASE_URL}marcaje20_13.zip`}
+                    download="marcaje20_13.zip"
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Descargar Windows (marcaje20_13.zip)</span>
+                  </a>
                 </div>
 
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">

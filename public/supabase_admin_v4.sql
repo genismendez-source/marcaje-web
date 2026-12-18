@@ -748,6 +748,183 @@ BEGIN
 END;
 $$;
 
+-- 4B. Integración con licencias de Windows (historial_equipos + sincronización automática PC -> nube)
+DO $$
+BEGIN
+  IF to_regclass('public.historial_equipos') IS NOT NULL THEN
+    ALTER TABLE public.historial_equipos ADD COLUMN IF NOT EXISTS empresa TEXT;
+    ALTER TABLE public.historial_equipos ADD COLUMN IF NOT EXISTS titular TEXT;
+    ALTER TABLE public.historial_equipos ADD COLUMN IF NOT EXISTS max_empleados INTEGER;
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.ace_sincronizar_licencia_desde_pc(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_empresa TEXT,
+  p_tipo TEXT,
+  p_fecha_expira TEXT DEFAULT NULL,
+  p_max_empleados INTEGER DEFAULT 0,
+  p_titular TEXT DEFAULT '',
+  p_nif TEXT DEFAULT '',
+  p_equipo_hw TEXT DEFAULT ''
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_sec TEXT := btrim(COALESCE(p_secreto, ''));
+  v_emp TEXT := upper(btrim(COALESCE(p_empresa, '')));
+  v_tipo TEXT := upper(btrim(COALESCE(p_tipo, 'PERPETUA')));
+  v_exp_raw TEXT := btrim(COALESCE(p_fecha_expira, ''));
+  v_exp DATE := NULL;
+  v_max_emp INTEGER := GREATEST(COALESCE(p_max_empleados, 0), 0);
+  v_titular TEXT := btrim(COALESCE(p_titular, ''));
+  v_nif TEXT := upper(btrim(COALESCE(p_nif, '')));
+  v_hw TEXT := btrim(COALESCE(p_equipo_hw, ''));
+  v_actual public._ace_licencias_empresa%ROWTYPE;
+  v_tiene_actual BOOLEAN := false;
+BEGIN
+  PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
+
+  IF v_emp = '' OR left(v_emp, 2) = '__' THEN
+    IF v_cid <> '__JEFE__' AND v_cid <> '__SUPER__' THEN
+      v_emp := v_cid;
+    ELSE
+      RETURN jsonb_build_object('ok', false, 'motivo', 'EMPRESA_REQUERIDA');
+    END IF;
+  END IF;
+
+  IF v_cid <> '__JEFE__' AND v_cid <> '__SUPER__' AND v_emp <> v_cid THEN
+    RAISE EXCEPTION 'No puedes sincronizar la licencia de otra empresa (%).', v_emp;
+  END IF;
+
+  IF to_regclass('public.historial_equipos') IS NOT NULL AND v_hw <> '' THEN
+    UPDATE public.historial_equipos
+    SET
+      empresa = v_emp,
+      titular = COALESCE(NULLIF(v_titular, ''), titular),
+      max_empleados = CASE WHEN v_max_emp > 0 THEN v_max_emp ELSE max_empleados END
+    WHERE equipo_uuid = v_hw
+      AND (empresa IS NULL OR btrim(empresa) = '');
+  END IF;
+
+  IF v_tipo IN ('PERPETUA', 'PERMANENTE', 'ILIMITADA') OR v_exp_raw = '' THEN
+    v_exp := NULL;
+  ELSIF v_exp_raw ~ '^\d{4}-\d{2}-\d{2}$' THEN
+    v_exp := v_exp_raw::DATE;
+  ELSIF v_exp_raw ~ '^\d{2}/\d{2}/\d{4}$' THEN
+    v_exp := to_date(v_exp_raw, 'DD/MM/YYYY');
+  ELSE
+    v_exp := NULL;
+  END IF;
+
+  SELECT * INTO v_actual FROM public._ace_licencias_empresa WHERE empresa = v_emp LIMIT 1;
+  v_tiene_actual := FOUND;
+
+  -- Si __SUPER__ suspendió manualmente la empresa, no la reactivamos desde el PC.
+  IF v_tiene_actual AND upper(COALESCE(v_actual.estado, '')) = 'SUSPENDIDA' THEN
+    RETURN jsonb_build_object('ok', true, 'omitida', 'SUSPENDIDA_MANUAL', 'licencia', public._ace_evaluar_licencia_empresa(v_emp));
+  END IF;
+
+  INSERT INTO public._ace_licencias_empresa (
+    empresa, estado, fecha_inicio, fecha_expira, dias_gracia, max_empleados,
+    permitir_web, permitir_movil, permitir_auto_marcaje, titular, nif, notas, actualizado
+  )
+  VALUES (
+    v_emp,
+    'ACTIVA',
+    CURRENT_DATE,
+    v_exp,
+    15,
+    v_max_emp,
+    true,
+    true,
+    true,
+    v_titular,
+    v_nif,
+    'Sincronizada desde Windows' || CASE WHEN v_hw <> '' THEN ' (' || v_hw || ')' ELSE '' END,
+    now()
+  )
+  ON CONFLICT (empresa) DO UPDATE SET
+    estado = 'ACTIVA',
+    fecha_expira = EXCLUDED.fecha_expira,
+    max_empleados = CASE WHEN EXCLUDED.max_empleados > 0 THEN EXCLUDED.max_empleados ELSE public._ace_licencias_empresa.max_empleados END,
+    titular = COALESCE(NULLIF(EXCLUDED.titular, ''), public._ace_licencias_empresa.titular),
+    nif = COALESCE(NULLIF(EXCLUDED.nif, ''), public._ace_licencias_empresa.nif),
+    notas = CASE
+      WHEN btrim(COALESCE(public._ace_licencias_empresa.notas, '')) = ''
+        OR public._ace_licencias_empresa.notas LIKE 'Sincronizada desde Windows%'
+      THEN EXCLUDED.notas
+      ELSE public._ace_licencias_empresa.notas
+    END,
+    actualizado = now();
+
+  PERFORM public._ace_registrar_auditoria_sql(
+    v_emp,
+    'PC:' || COALESCE(NULLIF(v_hw, ''), v_emp),
+    'SYNC_LICENCIA_PC',
+    'Tipo=' || v_tipo || COALESCE(', Expira=' || v_exp::TEXT, ', Perpetua')
+  );
+
+  RETURN jsonb_build_object('ok', true, 'licencia', public._ace_evaluar_licencia_empresa(v_emp));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ace_admin_listar_historial_equipos(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT,
+  p_limite INTEGER DEFAULT 100
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_rol TEXT;
+  v_alc TEXT;
+  v_lim INTEGER := LEAST(GREATEST(COALESCE(p_limite, 100), 1), 300);
+  v_rows JSONB := '[]'::JSONB;
+BEGIN
+  SELECT rol_admin, empresa_alcance INTO v_rol, v_alc
+  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
+
+  IF v_rol <> '__SUPER__' THEN
+    RAISE EXCEPTION 'Solo el Superusuario (__SUPER__) puede consultar historial_equipos.';
+  END IF;
+
+  IF to_regclass('public.historial_equipos') IS NULL THEN
+    RETURN jsonb_build_object('ok', true, 'existe_tabla', false, 'equipos', '[]'::JSONB);
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(sub.obj), '[]'::JSONB) INTO v_rows
+  FROM (
+    SELECT jsonb_build_object(
+      'id', COALESCE(j->>'id', ''),
+      'equipo_uuid', COALESCE(j->>'equipo_uuid', ''),
+      'empresa', COALESCE(j->>'empresa', ''),
+      'version_ace', COALESCE(j->>'version_ace', ''),
+      'sistema_operativo', COALESCE(j->>'sistema_operativo', ''),
+      'caducidad_licencia', COALESCE(j->>'caducidad_licencia', ''),
+      'titular', COALESCE(j->>'titular', ''),
+      'max_empleados', COALESCE(NULLIF(j->>'max_empleados', '')::INTEGER, 0),
+      'fecha', COALESCE(j->>'ultima_conexion', j->>'updated_at', j->>'actualizado', j->>'created_at', j->>'fecha', '')
+    ) AS obj
+    FROM (
+      SELECT to_jsonb(h) AS j
+      FROM public.historial_equipos h
+      ORDER BY h.id DESC
+      LIMIT v_lim
+    ) t
+  ) sub;
+
+  RETURN jsonb_build_object('ok', true, 'existe_tabla', true, 'equipos', v_rows);
+END;
+$$;
+
 -- 5. Lectura unificada de datos para Panel de Gestión y sincronización ligera de reglas/festivos
 CREATE OR REPLACE FUNCTION public.ace_listar_reglas_y_festivos(
   p_clave_id TEXT,
@@ -2577,6 +2754,8 @@ GRANT EXECUTE ON FUNCTION public.ace_admin_verificar(TEXT, TEXT, TEXT) TO anon, 
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_credencial_empresa(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_obtener_licencia_empresa(TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_guardar_licencia(TEXT, TEXT, TEXT, JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_sincronizar_licencia_desde_pc(TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ace_admin_listar_historial_equipos(TEXT, TEXT, TEXT, INTEGER) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_listar_reglas_y_festivos(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_listar_conceptos_y_permisos(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_registrar_permiso_empleado(TEXT, TEXT, JSONB) TO anon, authenticated;

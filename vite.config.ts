@@ -19,8 +19,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: base,
-          name: 'ACE Control Horario Móvil',
-          short_name: 'ACE Horario',
+          name: 'Control Horario',
+          short_name: 'Control Horario',
           description: 'Control Horario Legal ACE v3 para Android 16: marcajes firmados con Ed25519 y consulta de jornadas.',
           theme_color: '#0F3D6E',
           background_color: '#F8FAFC',

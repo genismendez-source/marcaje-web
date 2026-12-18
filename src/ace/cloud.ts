@@ -654,6 +654,53 @@ export async function adminGuardarLicencia(
   return res?.licencia ? normalizarLicenciaEmpresa(res.licencia) : null;
 }
 
+export interface HistorialEquipoNube {
+  id: string;
+  equipo_uuid: string;
+  empresa: string;
+  version_ace: string;
+  sistema_operativo: string;
+  caducidad_licencia: string;
+  titular: string;
+  max_empleados: number;
+  fecha: string;
+}
+
+export async function adminListarHistorialEquipos(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  limite = 100,
+): Promise<{existeTabla: boolean; equipos: HistorialEquipoNube[]}> {
+  const res = await llamarRpc<{
+    ok?: boolean;
+    existe_tabla?: boolean;
+    equipos?: Array<Record<string, unknown>>;
+  }>(
+    cfg,
+    'ace_admin_listar_historial_equipos',
+    {
+      p_admin_clave: session.adminClave,
+      p_limite: limite,
+    },
+    15_000,
+  );
+  const lista = Array.isArray(res?.equipos) ? res.equipos : [];
+  return {
+    existeTabla: res?.existe_tabla !== false,
+    equipos: lista.map((r) => ({
+      id: String(r.id ?? ''),
+      equipo_uuid: String(r.equipo_uuid ?? '').trim(),
+      empresa: String(r.empresa ?? '').trim().toUpperCase(),
+      version_ace: String(r.version_ace ?? '').trim(),
+      sistema_operativo: String(r.sistema_operativo ?? '').trim(),
+      caducidad_licencia: String(r.caducidad_licencia ?? '').trim(),
+      titular: String(r.titular ?? '').trim(),
+      max_empleados: Math.max(0, Number(r.max_empleados ?? 0) || 0),
+      fecha: String(r.fecha ?? '').trim(),
+    })),
+  };
+}
+
 export interface PanelAdminNube {
   rol: import('./types').AdminRole;
   empresa_alcance: string | null;

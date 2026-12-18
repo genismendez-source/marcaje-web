@@ -1232,13 +1232,31 @@ def _nube_enviar_telemetria_equipo():
         return
     try:
         lic = evaluar_licencia() or {}
+        codigo_hw = codigo_solicitud_equipo()
         caducidad = lic.get("expira") or lic.get("tipo") or ""
-        if nube_ace.enviar_telemetria(VERSION, codigo_solicitud_equipo(), caducidad):
+        if nube_ace.enviar_telemetria(VERSION, codigo_hw, caducidad):
             _telemetria_enviada = True
             log.info("Equipo registrado en historial_equipos.")
         else:
             log.warning("No se pudo registrar el equipo en historial_equipos: %s",
                         getattr(nube_ace, "ultimo_error", ""))
+        if (
+            not ES_MODO_JEFE
+            and str(lic.get("estado") or "").upper() == "ACTIVA"
+            and hasattr(nube_ace, "sincronizar_licencia_desde_pc")
+        ):
+            try:
+                nube_ace.sincronizar_licencia_desde_pc(
+                    empresa=EMPRESA_BASE,
+                    tipo=str(lic.get("tipo") or "PERPETUA"),
+                    fecha_expira=str(lic.get("expira") or ""),
+                    max_empleados=int(lic.get("max_empleados") or 0),
+                    titular=str(lic.get("titular") or ""),
+                    nif=str(lic.get("nif") or ""),
+                    equipo_hw=codigo_hw,
+                )
+            except Exception as e_lic:
+                log.debug("Licencia Windows no sincronizada a la nube: %s", e_lic)
     except Exception as e:
         log.warning("Telemetría de equipo no enviada: %s", e)
 

@@ -120,7 +120,7 @@ function buildAndroidManifest(): string {
     <application
         android:allowBackup="false"
         android:icon="@android:drawable/ic_menu_recent_history"
-        android:label="ACE Horario"
+        android:label="Control Horario"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:usesCleartextTraffic="false">
@@ -883,7 +883,7 @@ fun AceHorarioApp(identity: DeviceIdentity, db: AceDatabase, cloud: AceCloudClie
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("ACE Control Horario", fontWeight = FontWeight.Bold) },
+                title = { Text("Control Horario", fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(onClick = { sincronizar() }) {
                         Icon(Icons.Default.CloudSync, contentDescription = "Sincronizar")
@@ -979,7 +979,7 @@ private fun SelectionCard(code: String, onCopy: () -> Unit) {
 }
 
 function buildGithubActionYml(): string {
-  return `name: Compilar APK Android 16 (ACE Control Horario)
+  return `name: Compilar APK Android 16 (Control Horario)
 
 on:
   push:
@@ -1024,7 +1024,7 @@ jobs:
 }
 
 function buildReadmeMd(): string {
-  return `# ACE Control Horario — APK Nativa para Android 16 (API 36)
+  return `# Control Horario — APK Nativa para Android 16 (API 36)
 
 Proyecto Android nativo en **Kotlin + Jetpack Compose (Material 3)** configurado para **Android 16 (\`compileSdk = 36\`, \`targetSdk = 36\`, \`minSdk = 26\`)**, 100% compatible con el protocolo **ACE v3** (\`ace_integridad.py\`, \`ace_dispositivo.py\`, \`ace_nube_v3.py\` y \`ace_cloud_sync.py\`).
 
@@ -1064,7 +1064,7 @@ export async function generarZipProyectoAndroid16(cfg: CloudConfig): Promise<Blo
 
   const app = root.folder('app')!;
   app.file('build.gradle.kts', buildAppGradle());
-  app.file('proguard-rules.pro', '# Reglas ProGuard para ACE Control Horario\n');
+  app.file('proguard-rules.pro', '# Reglas ProGuard para Control Horario\n');
 
   const main = app.folder('src/main')!;
   main.file('AndroidManifest.xml', buildAndroidManifest());

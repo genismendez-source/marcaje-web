@@ -686,6 +686,15 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
                   : 'Descargar proyecto APK Android 16 (.zip)'}
               </span>
             </button>
+
+            <a
+              href={`${import.meta.env.BASE_URL}marcaje20_13.zip`}
+              download="marcaje20_13.zip"
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-slate-50 transition-all"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Descargar actualización Windows (marcaje20_13.zip)</span>
+            </a>
           </div>
         </section>
 

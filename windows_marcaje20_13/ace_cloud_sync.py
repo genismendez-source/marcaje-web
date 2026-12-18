@@ -641,3 +641,34 @@ class ConectorNubeACE:
         ) or {}
         return res.get("licencia") if isinstance(res, dict) else None
 
+    def sincronizar_licencia_desde_pc(
+        self,
+        empresa,
+        tipo="PERPETUA",
+        fecha_expira="",
+        max_empleados=0,
+        titular="",
+        nif="",
+        equipo_hw="",
+    ):
+        if not self.activo:
+            return None
+        try:
+            return self._rpc(
+                "ace_sincronizar_licencia_desde_pc",
+                {
+                    "p_empresa": str(empresa or "").strip().upper(),
+                    "p_tipo": str(tipo or "PERPETUA").strip().upper(),
+                    "p_fecha_expira": str(fecha_expira or "").strip() or None,
+                    "p_max_empleados": int(max_empleados or 0),
+                    "p_titular": str(titular or "").strip(),
+                    "p_nif": str(nif or "").strip().upper(),
+                    "p_equipo_hw": str(equipo_hw or "").strip(),
+                },
+                timeout=10.0,
+            )
+        except RuntimeError as e:
+            if self.es_error_falta_sql_v4(str(e)):
+                return None
+            self.ultimo_error = str(e)
+            return None

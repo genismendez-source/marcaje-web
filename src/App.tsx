@@ -960,7 +960,7 @@ export default function App() {
             onClick={() => setTab('fichar')}
             className="text-base sm:text-lg font-extrabold tracking-tight text-[#0F3D6E] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            ACE Control Horario
+            Control Horario
           </button>
 
           <nav aria-label="Navegación principal" className="hidden md:flex items-center gap-7">
