@@ -540,8 +540,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
               <h1 className="text-lg sm:text-xl font-bold text-slate-900 truncate">
                 {empresaActualObj?.nombre || `Empresa ${empresaCodigoActual}`}
               </h1>
-              <p className="text-xs text-slate-500 capitalize truncate">
-                {fechaLarga} · {formatFechaEs(ahora)}
+              <p className="text-xs text-slate-500 first-letter:uppercase truncate">
+                {fechaLarga}
               </p>
             </div>
           </div>
