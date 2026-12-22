@@ -25,6 +25,7 @@ import {
 import {
   adminEliminarConcepto,
   adminEliminarFestivo,
+  adminEstablecerClaveEmpleado,
   adminGuardarConcepto,
   adminGuardarCorreccion,
   adminGuardarCredencialEmpresa,
@@ -45,7 +46,6 @@ import {
   crearCorreccionFirmadaV3,
   formatFechaEs,
   formatHoraEs,
-  generarHashPinAdmin,
   verificarIntegridadSistema,
 } from '../ace/crypto';
 import {
@@ -354,9 +354,11 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       return;
     }
 
-    const claveFinal = empClaveNueva.trim()
-      ? generarHashPinAdmin(empClaveNueva.trim())
-      : existente?.clave || '';
+    const nuevaClave = empClaveNueva.trim();
+    if (nuevaClave && nuevaClave.length < 4) {
+      setAvisoGlobal({tipo: 'error', texto: 'La contraseña del empleado debe tener al menos 4 caracteres.'});
+      return;
+    }
 
     setOcupado(true);
     try {
@@ -368,15 +370,20 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
         horario_manana: empHorMan.trim(),
         horario_tarde: empHorTar.trim(),
         jornada_horas: Number(empHorasDia) > 0 ? Number(empHorasDia) : 8,
-        clave: claveFinal,
+        clave: nuevaClave ? '__SERVER_AUTH__' : existente?.clave || '',
         activo: empActivo,
         marcaje_auto: empAuto,
         empresa: cod,
       });
+      if (nuevaClave) {
+        await adminEstablecerClaveEmpleado(cloudCfgAdmin, session, key, nuevaClave);
+      }
       await onRefrescarPanel();
       setAvisoGlobal({
         tipo: 'ok',
-        texto: `Empleado ${key} (${empNombre.trim()}) guardado en Supabase.`,
+        texto: nuevaClave
+          ? `Empleado ${key} (${empNombre.trim()}) guardado con clave protegida en el servidor.`
+          : `Empleado ${key} (${empNombre.trim()}) guardado en Supabase.`,
       });
       limpiarFormEmpleado();
     } catch (err) {
@@ -4013,6 +4020,58 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                   >
                     <ShieldCheck className="w-4 h-4" />
                     <span>Copiar parche seguridad v4.3 (RGPD)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const resp = await fetch(`${import.meta.env.BASE_URL}supabase_seguridad_v4_4_a.sql`, {
+                          cache: 'no-store',
+                        });
+                        if (!resp.ok) throw new Error('No se pudo cargar el parche v4.4A.');
+                        const txt = await resp.text();
+                        await copiarTextoSeguro(txt);
+                        setAvisoGlobal({
+                          tipo: 'ok',
+                          texto: 'Parche v4.4 Parte A (bloqueo real por intentos) copiado. Pégalo en Supabase → SQL Editor y pulsa Run.',
+                        });
+                      } catch (err) {
+                        setAvisoGlobal({
+                          tipo: 'error',
+                          texto: err instanceof Error ? err.message : 'No se pudo copiar el parche v4.4A.',
+                        });
+                      }
+                    }}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-[#0F3D6E]/30 bg-[#0F3D6E]/5 text-xs font-semibold text-[#0F3D6E] hover:bg-[#0F3D6E]/10 cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Copiar parche v4.4A (Bloqueo)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const resp = await fetch(`${import.meta.env.BASE_URL}supabase_seguridad_v4_4_b.sql`, {
+                          cache: 'no-store',
+                        });
+                        if (!resp.ok) throw new Error('No se pudo cargar el parche v4.4B.');
+                        const txt = await resp.text();
+                        await copiarTextoSeguro(txt);
+                        setAvisoGlobal({
+                          tipo: 'ok',
+                          texto: 'Parche v4.4 Parte B (sesiones y permisos en servidor) copiado. Pégalo en Supabase → SQL Editor después de la Parte A y pulsa Run.',
+                        });
+                      } catch (err) {
+                        setAvisoGlobal({
+                          tipo: 'error',
+                          texto: err instanceof Error ? err.message : 'No se pudo copiar el parche v4.4B.',
+                        });
+                      }
+                    }}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-[#0F3D6E]/30 bg-[#0F3D6E]/5 text-xs font-semibold text-[#0F3D6E] hover:bg-[#0F3D6E]/10 cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Copiar parche v4.4B (Sesiones)</span>
                   </button>
                 </div>
 

@@ -565,11 +565,44 @@ class ConectorNubeACE:
         )
 
     def admin_verificar(self, admin_clave):
-        return self._rpc(
+        res = self._rpc(
             "ace_admin_verificar",
             {"p_admin_clave": str(admin_clave or "")},
             timeout=15.0,
         ) or {}
+        if isinstance(res, dict) and res.get("ok") is False:
+            raise RuntimeError(str(res.get("error") or "Contraseña de administrador incorrecta."))
+        return res
+
+    def admin_establecer_clave_empleado(self, admin_clave, num_empleado, clave_nueva):
+        return self._rpc(
+            "ace_admin_establecer_clave_empleado",
+            {
+                "p_admin_clave": str(admin_clave or ""),
+                "p_num_empleado": str(num_empleado or "").strip(),
+                "p_clave_nueva": str(clave_nueva or "").strip(),
+            },
+            timeout=15.0,
+        ) or {}
+
+    def empleado_iniciar_sesion(self, num_empleado, clave, equipo_id=""):
+        return self._rpc(
+            "ace_empleado_iniciar_sesion",
+            {
+                "p_num_empleado": str(num_empleado or "").strip(),
+                "p_clave": str(clave or ""),
+                "p_equipo_id": str(equipo_id or "").strip(),
+            },
+            timeout=15.0,
+        ) or {}
+
+    def empleado_cerrar_sesion(self, token):
+        if not token:
+            return
+        try:
+            self._rpc("ace_empleado_cerrar_sesion", {"p_token": str(token)}, timeout=8.0)
+        except Exception:
+            pass
 
     def admin_obtener_panel(self, admin_clave, empresa_filtro=None):
         return self._rpc(

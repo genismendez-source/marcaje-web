@@ -13,7 +13,7 @@ import {
   resumenMensual,
   separarClaveEmpleado,
 } from '../ace/shifts';
-import {esHashClaveSeguro, tieneClaveAlmacenada, verificarClaveEmpleado} from '../ace/crypto';
+import {empleadoIniciarSesion, nubeConfigurada} from '../ace/cloud';
 import type {
   CloudConfig,
   CorreccionV3,
@@ -42,7 +42,8 @@ interface HistoryViewProps {
     refUuid?: string;
     registroId?: number | null;
   }) => void;
-  onAutorizarEmpleado: (empKey: string | null) => void;
+  equipoId?: string;
+  onAutorizarEmpleado: (empKey: string | null, token?: string, permisosPropios?: PermisoNube[]) => void;
   onSincronizar: () => Promise<void>;
   sincronizando: boolean;
 }
@@ -64,6 +65,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   empresaScopeAdmin = null,
   puedeCorregir = false,
   onSolicitarCorreccion,
+  equipoId = '',
   onAutorizarEmpleado,
   onSincronizar,
   sincronizando,
@@ -212,7 +214,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     [filas],
   );
 
-  const handleAutenticar = (e: React.FormEvent) => {
+  const handleAutenticar = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorAuth('');
     const key = claveEmpleado(empCodEfectivo, numLocalEfectivo);
@@ -221,28 +223,36 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       setErrorAuth(`No existe el empleado ${key}.`);
       return;
     }
-    if (!tieneClaveAlmacenada(emp.clave)) {
+    if (esClaveJefe || !nubeConfigurada(cloudCfg)) {
       setErrorAuth(
         esClaveJefe
-          ? 'La sesión está conectada con __JEFE__ (solo lectura), que no descarga contraseñas de empleados. Para acceso de trabajador, configura el cloud_secreto.json de su empresa en Nube y APK.'
-          : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su contraseña en Gestión o ACE PC y sincroniza.',
+          ? 'La sesión __JEFE__ (solo lectura) no permite acceso personal de empleado. Configura el cloud_secreto.json de su empresa en Nube y APK.'
+          : 'Configura la conexión con Supabase para verificar tu clave de forma segura en el servidor.',
       );
       return;
     }
-    if (!esHashClaveSeguro(emp.clave)) {
+    if (!claveInput.trim()) {
+      setErrorAuth('Introduce tu clave personal.');
+      return;
+    }
+    try {
+      const res = await empleadoIniciarSesion(cloudCfg, key, claveInput, equipoId);
+      if (!res.ok || !res.token) {
+        setErrorAuth(res.error || 'Clave incorrecta.');
+        setClaveInput('');
+        return;
+      }
+      setClaveInput('');
+      onAutorizarEmpleado(key, res.token, res.permisos);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
       setErrorAuth(
-        'Por seguridad ya no se admiten claves sin cifrar. Pide al administrador que actualice tu clave en Gestión → Empleados o en ACE Windows.',
+        /pgrst202|could not find/i.test(msg)
+          ? 'Aplica el parche v4.4B (Sesiones) en Supabase desde Gestión → Integridad y Backup.'
+          : 'Error de conexión verificando tu clave en el servidor.',
       );
       setClaveInput('');
-      return;
     }
-    if (!verificarClaveEmpleado(claveInput, emp.clave)) {
-      setErrorAuth('Clave incorrecta.');
-      setClaveInput('');
-      return;
-    }
-    setClaveInput('');
-    onAutorizarEmpleado(key);
   };
 
   const handleExportarCsv = () => {

@@ -183,13 +183,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_correcciones_evento_uuid ON public.correcci
 -- 2. Credencial inicial de SUPERUSUARIO (__SUPER__)
 -- IMPORTANTE: Sustituye PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar.
 -- Si ya existe __SUPER__, esta sentencia NO la sobrescribe.
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM public._ace_admin_credenciales WHERE rol = '__SUPER__') THEN
-    RAISE EXCEPTION 'Debes configurar una clave segura propia para __SUPER__ (mínimo 12 caracteres) sustituyendo PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar este script.';
-  END IF;
-END $$;
-
 CREATE TABLE IF NOT EXISTS public._ace_admin_intentos (
   clave TEXT PRIMARY KEY,
   intentos INTEGER NOT NULL DEFAULT 0,
@@ -200,12 +193,24 @@ ALTER TABLE public._ace_admin_intentos ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public._ace_admin_intentos FROM PUBLIC, anon, authenticated;
 
 INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta)
-VALUES (
+SELECT
   '__SUPER__',
-  crypt('PON_AQUI_TU_SECRETO_SUPER_SEGURO', gen_salt('bf', 10)),
+  crypt(v.c, gen_salt('bf', 10)),
   'Superusuario Global'
-)
+FROM (VALUES ('PON_AQUI_TU_SECRETO_SUPER_SEGURO')) AS v(c)
+WHERE v.c <> 'PON_AQUI_' || 'TU_SECRETO_SUPER_SEGURO' AND length(v.c) >= 12
 ON CONFLICT (rol) DO NOTHING;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public._ace_admin_credenciales
+    WHERE rol = '__SUPER__'
+      AND crypt('PON_AQUI_' || 'TU_SECRETO_SUPER_SEGURO', secreto_hash) <> secreto_hash
+  ) THEN
+    RAISE EXCEPTION 'Debes configurar una clave segura propia para __SUPER__ (mínimo 12 caracteres) sustituyendo PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar este script.';
+  END IF;
+END $$;
 
 -- Reglas globales por defecto
 INSERT INTO public._ace_reglas_empresa (empresa)
@@ -254,6 +259,158 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public._ace_ip_cliente_hash()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_hdr JSONB;
+  v_ip TEXT := '';
+BEGIN
+  BEGIN
+    v_hdr := NULLIF(current_setting('request.headers', true), '')::jsonb;
+  EXCEPTION WHEN others THEN
+    v_hdr := NULL;
+  END;
+  IF v_hdr IS NOT NULL THEN
+    v_ip := btrim(COALESCE(
+      NULLIF(v_hdr->>'cf-connecting-ip', ''),
+      NULLIF(split_part(COALESCE(v_hdr->>'x-forwarded-for', ''), ',', 1), ''),
+      NULLIF(v_hdr->>'x-real-ip', ''),
+      ''
+    ));
+  END IF;
+  IF v_ip = '' THEN RETURN 'noip'; END IF;
+  RETURN left(encode(digest(v_ip, 'sha256'), 'hex'), 24);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._ace_registrar_fallo_intento(
+  p_clave TEXT,
+  p_max1 INTEGER DEFAULT 5,
+  p_min1 INTEGER DEFAULT 15,
+  p_max2 INTEGER DEFAULT 10,
+  p_min2 INTEGER DEFAULT 60
+) RETURNS TIMESTAMPTZ
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_n INTEGER := 0;
+  v_bloq TIMESTAMPTZ := NULL;
+BEGIN
+  INSERT INTO public._ace_admin_intentos (clave, intentos, bloqueado_hasta, actualizado)
+  VALUES (p_clave, 1, NULL, now())
+  ON CONFLICT (clave) DO UPDATE SET
+    intentos = CASE
+      WHEN public._ace_admin_intentos.actualizado < now() - interval '60 minutes' THEN 1
+      ELSE public._ace_admin_intentos.intentos + 1
+    END,
+    actualizado = now()
+  RETURNING intentos INTO v_n;
+
+  IF v_n >= p_max2 THEN
+    v_bloq := now() + make_interval(mins => p_min2);
+  ELSIF v_n >= p_max1 THEN
+    v_bloq := now() + make_interval(mins => p_min1);
+  END IF;
+
+  IF v_bloq IS NOT NULL THEN
+    UPDATE public._ace_admin_intentos SET bloqueado_hasta = v_bloq, actualizado = now() WHERE clave = p_clave;
+  END IF;
+  RETURN v_bloq;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._ace_verificar_admin_resultado(
+  p_clave_id TEXT,
+  p_secreto TEXT,
+  p_admin_clave TEXT DEFAULT ''
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
+  v_sec TEXT := btrim(COALESCE(p_secreto, ''));
+  v_adm TEXT := btrim(COALESCE(p_admin_clave, ''));
+  v_ip TEXT := public._ace_ip_cliente_hash();
+  v_key_ip TEXT;
+  v_key_glob TEXT;
+  v_int public._ace_admin_intentos%ROWTYPE;
+  v_hash TEXT;
+  v_etq TEXT;
+  v_bloq TIMESTAMPTZ;
+BEGIN
+  IF v_cid = '' OR v_cid = '__JEFE__' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'SIN_PERMISOS',
+      'error', format('El perfil %s no tiene permisos de administración.', COALESCE(NULLIF(v_cid, ''), 'vacío')));
+  END IF;
+
+  v_key_ip := 'ADM:' || v_cid || ':' || v_ip;
+  v_key_glob := 'ADM:' || v_cid;
+
+  SELECT * INTO v_int FROM public._ace_admin_intentos WHERE clave = v_key_ip LIMIT 1;
+  IF FOUND AND v_int.bloqueado_hasta IS NOT NULL AND v_int.bloqueado_hasta > now() THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'BLOQUEADO', 'bloqueado_hasta', v_int.bloqueado_hasta,
+      'error', format('Demasiados intentos fallidos. Espera hasta %s UTC para volver a intentarlo.',
+        to_char(v_int.bloqueado_hasta AT TIME ZONE 'UTC', 'HH24:MI:SS')));
+  END IF;
+
+  IF v_cid <> '__SUPER__' THEN
+    SELECT * INTO v_int FROM public._ace_admin_intentos WHERE clave = v_key_glob LIMIT 1;
+    IF FOUND AND v_int.bloqueado_hasta IS NOT NULL AND v_int.bloqueado_hasta > now() THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'BLOQUEADO', 'bloqueado_hasta', v_int.bloqueado_hasta,
+        'error', format('Cuenta temporalmente protegida. Espera hasta %s UTC para volver a intentarlo.',
+          to_char(v_int.bloqueado_hasta AT TIME ZONE 'UTC', 'HH24:MI:SS')));
+    END IF;
+  END IF;
+
+  IF v_cid = '__SUPER__' THEN
+    SELECT secreto_hash, nombre_etiqueta INTO v_hash, v_etq FROM public._ace_admin_credenciales WHERE rol = '__SUPER__';
+    IF v_hash IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'NO_INICIALIZADO',
+        'error', 'El rol __SUPER__ aún no está inicializado en _ace_admin_credenciales.');
+    END IF;
+    IF (v_sec <> '' AND crypt(v_sec, v_hash) = v_hash) OR (v_adm <> '' AND crypt(v_adm, v_hash) = v_hash) THEN
+      DELETE FROM public._ace_admin_intentos WHERE clave = v_key_ip;
+      RETURN jsonb_build_object('ok', true, 'rol', '__SUPER__', 'empresa', NULL, 'etiqueta', COALESCE(v_etq, ''));
+    END IF;
+    v_bloq := public._ace_registrar_fallo_intento(v_key_ip, 5, 15, 10, 60);
+    RETURN jsonb_build_object('ok', false, 'code', CASE WHEN v_bloq IS NOT NULL THEN 'BLOQUEADO' ELSE 'CREDENCIALES_INVALIDAS' END,
+      'bloqueado_hasta', v_bloq, 'error', 'Secreto de Superusuario incorrecto.');
+  END IF;
+
+  BEGIN
+    PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
+  EXCEPTION WHEN others THEN
+    PERFORM public._ace_registrar_fallo_intento(v_key_ip, 5, 15, 10, 60);
+    RETURN jsonb_build_object('ok', false, 'code', 'EMPRESA_INVALIDA', 'error', SQLERRM);
+  END;
+
+  SELECT secreto_hash, nombre_etiqueta INTO v_hash, v_etq FROM public._ace_admin_credenciales WHERE rol = v_cid;
+  IF v_hash IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'NO_CONFIGURADO',
+      'error', 'Esta empresa aún no tiene contraseña de administrador configurada.');
+  END IF;
+
+  IF v_adm = '' OR crypt(v_adm, v_hash) <> v_hash THEN
+    v_bloq := public._ace_registrar_fallo_intento(v_key_ip, 5, 15, 10, 60);
+    PERFORM public._ace_registrar_fallo_intento(v_key_glob, 25, 15, 50, 60);
+    RETURN jsonb_build_object('ok', false, 'code', CASE WHEN v_bloq IS NOT NULL THEN 'BLOQUEADO' ELSE 'CREDENCIALES_INVALIDAS' END,
+      'bloqueado_hasta', v_bloq, 'error', 'Contraseña de administrador incorrecta.');
+  END IF;
+
+  DELETE FROM public._ace_admin_intentos WHERE clave IN (v_key_ip, v_key_glob);
+  RETURN jsonb_build_object('ok', true, 'rol', 'EMPRESA', 'empresa', v_cid, 'etiqueta', COALESCE(v_etq, ''));
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public._ace_resolver_admin(
   p_clave_id TEXT,
   p_secreto TEXT,
@@ -264,88 +421,13 @@ SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
-  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
-  v_sec TEXT := btrim(COALESCE(p_secreto, ''));
-  v_adm TEXT := btrim(COALESCE(p_admin_clave, ''));
-  v_hash TEXT;
-  v_intento public._ace_admin_intentos%ROWTYPE;
-  v_clave_lim TEXT := 'ADM:' || COALESCE(NULLIF(upper(btrim(COALESCE(p_clave_id, ''))), ''), 'ANON');
-  v_intentos_nuevo INTEGER := 0;
-  v_bloq_min INTEGER := 0;
+  v_res JSONB;
 BEGIN
-  SELECT * INTO v_intento FROM public._ace_admin_intentos WHERE clave = v_clave_lim LIMIT 1;
-  IF FOUND AND v_intento.bloqueado_hasta IS NOT NULL AND v_intento.bloqueado_hasta > now() THEN
-    RAISE EXCEPTION 'Demasiados intentos fallidos. Espera hasta % UTC para volver a intentarlo.',
-      to_char(v_intento.bloqueado_hasta AT TIME ZONE 'UTC', 'HH24:MI:SS');
+  v_res := public._ace_verificar_admin_resultado(p_clave_id, p_secreto, p_admin_clave);
+  IF NOT COALESCE((v_res->>'ok')::BOOLEAN, false) THEN
+    RAISE EXCEPTION '%', COALESCE(v_res->>'error', 'Acceso denegado.');
   END IF;
-
-  IF v_cid = '__SUPER__' THEN
-    SELECT secreto_hash INTO v_hash
-    FROM public._ace_admin_credenciales
-    WHERE rol = '__SUPER__';
-
-    IF v_hash IS NULL THEN
-      RAISE EXCEPTION 'El rol __SUPER__ aún no está inicializado en _ace_admin_credenciales.';
-    END IF;
-
-    IF (v_sec <> '' AND crypt(v_sec, v_hash) = v_hash)
-       OR (v_adm <> '' AND crypt(v_adm, v_hash) = v_hash) THEN
-      DELETE FROM public._ace_admin_intentos WHERE clave = v_clave_lim;
-      RETURN QUERY SELECT '__SUPER__'::TEXT, NULL::TEXT;
-      RETURN;
-    END IF;
-
-    v_intentos_nuevo := COALESCE(v_intento.intentos, 0) + 1;
-    v_bloq_min := CASE WHEN v_intentos_nuevo >= 10 THEN 60 WHEN v_intentos_nuevo >= 5 THEN 15 ELSE 0 END;
-    INSERT INTO public._ace_admin_intentos (clave, intentos, bloqueado_hasta, actualizado)
-    VALUES (
-      v_clave_lim,
-      v_intentos_nuevo,
-      CASE WHEN v_bloq_min > 0 THEN now() + make_interval(mins => v_bloq_min) ELSE NULL END,
-      now()
-    )
-    ON CONFLICT (clave) DO UPDATE SET
-      intentos = EXCLUDED.intentos,
-      bloqueado_hasta = EXCLUDED.bloqueado_hasta,
-      actualizado = now();
-    RAISE EXCEPTION 'Secreto de Superusuario incorrecto.';
-  END IF;
-
-  IF v_cid = '' OR v_cid = '__JEFE__' THEN
-    RAISE EXCEPTION 'El perfil % no tiene permisos de administración.', COALESCE(NULLIF(v_cid, ''), 'vacío');
-  END IF;
-
-  -- Primero comprobar que el dispositivo conoce el secreto válido de su empresa
-  PERFORM public._ace_validar_empresa_nube(v_cid, v_sec);
-
-  -- Después comprobar la contraseña de administrador independiente de esa empresa
-  SELECT secreto_hash INTO v_hash
-  FROM public._ace_admin_credenciales
-  WHERE rol = v_cid;
-
-  IF v_hash IS NULL THEN
-    RAISE EXCEPTION 'Esta empresa aún no tiene contraseña de administrador configurada.';
-  END IF;
-
-  IF v_adm = '' OR crypt(v_adm, v_hash) <> v_hash THEN
-    v_intentos_nuevo := COALESCE(v_intento.intentos, 0) + 1;
-    v_bloq_min := CASE WHEN v_intentos_nuevo >= 10 THEN 60 WHEN v_intentos_nuevo >= 5 THEN 15 ELSE 0 END;
-    INSERT INTO public._ace_admin_intentos (clave, intentos, bloqueado_hasta, actualizado)
-    VALUES (
-      v_clave_lim,
-      v_intentos_nuevo,
-      CASE WHEN v_bloq_min > 0 THEN now() + make_interval(mins => v_bloq_min) ELSE NULL END,
-      now()
-    )
-    ON CONFLICT (clave) DO UPDATE SET
-      intentos = EXCLUDED.intentos,
-      bloqueado_hasta = EXCLUDED.bloqueado_hasta,
-      actualizado = now();
-    RAISE EXCEPTION 'Contraseña de administrador de empresa incorrecta.';
-  END IF;
-
-  DELETE FROM public._ace_admin_intentos WHERE clave = v_clave_lim;
-  RETURN QUERY SELECT 'EMPRESA'::TEXT, v_cid;
+  RETURN QUERY SELECT v_res->>'rol', v_res->>'empresa';
 END;
 $$;
 
@@ -606,24 +688,8 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
-DECLARE
-  v_rol TEXT;
-  v_emp TEXT;
-  v_etq TEXT;
 BEGIN
-  SELECT rol_admin, empresa_alcance INTO v_rol, v_emp
-  FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_admin_clave);
-
-  SELECT nombre_etiqueta INTO v_etq
-  FROM public._ace_admin_credenciales
-  WHERE rol = CASE WHEN v_rol = '__SUPER__' THEN '__SUPER__' ELSE v_emp END;
-
-  RETURN jsonb_build_object(
-    'ok', true,
-    'rol', v_rol,
-    'empresa', v_emp,
-    'etiqueta', COALESCE(v_etq, '')
-  );
+  RETURN public._ace_verificar_admin_resultado(p_clave_id, p_secreto, p_admin_clave);
 END;
 $$;
 

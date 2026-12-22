@@ -462,10 +462,14 @@ export async function adminVerificarAcceso(
 ): Promise<import('./types').AdminSession> {
   const res = await llamarRpc<{
     ok: boolean;
-    rol: import('./types').AdminRole;
-    empresa: string | null;
+    rol?: import('./types').AdminRole;
+    empresa?: string | null;
     etiqueta?: string;
+    error?: string;
   }>(cfg, 'ace_admin_verificar', {p_admin_clave: adminClave}, 15_000);
+  if (!res || res.ok === false || !res.rol) {
+    throw new Error(res?.error || 'Contraseña de administrador incorrecta.');
+  }
   return {
     rol: res.rol,
     empresaAlcance: res.empresa ?? null,
@@ -474,6 +478,118 @@ export async function adminVerificarAcceso(
     nubeClaveId: cfg.claveId.trim(),
     nubeSecreto: cfg.secreto.trim(),
   };
+}
+
+export interface EmpleadoSesionResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  token?: string;
+  expira_en?: string;
+  empleado?: Omit<Empleado, 'clave'>;
+  permisos?: import('./types').PermisoNube[];
+}
+
+export async function empleadoIniciarSesion(
+  cfg: CloudConfig,
+  numEmpleado: string,
+  clave: string,
+  equipoId = '',
+): Promise<EmpleadoSesionResult> {
+  const res = await llamarRpc<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    token?: string;
+    expira_en?: string;
+    empleado?: Record<string, unknown>;
+    permisos?: Array<Record<string, unknown>>;
+  }>(
+    cfg,
+    'ace_empleado_iniciar_sesion',
+    {
+      p_num_empleado: numEmpleado.trim(),
+      p_clave: clave,
+      p_equipo_id: equipoId,
+    },
+    15_000,
+  );
+  if (!res || !res.ok || !res.token) {
+    return {
+      ok: false,
+      code: res?.code,
+      error: res?.error || 'No se pudo verificar la identidad del empleado.',
+    };
+  }
+  const e = res.empleado || {};
+  return {
+    ok: true,
+    token: res.token,
+    expira_en: res.expira_en,
+    empleado: {
+      num_empleado: String(e.num_empleado ?? numEmpleado),
+      nombre: String(e.nombre ?? ''),
+      departamento: String(e.departamento ?? ''),
+      jornada: String(e.jornada ?? 'Normal'),
+      horario_manana: String(e.horario_manana ?? ''),
+      horario_tarde: String(e.horario_tarde ?? ''),
+      jornada_horas: typeof e.jornada_horas === 'number' ? e.jornada_horas : 8,
+      activo: e.activo !== false,
+      marcaje_auto: e.marcaje_auto !== false,
+      empresa: String(e.empresa ?? ''),
+    },
+    permisos: Array.isArray(res.permisos) ? res.permisos.map(normalizarPermiso) : [],
+  };
+}
+
+export async function empleadoCerrarSesion(cfg: CloudConfig, token: string): Promise<void> {
+  if (!token) return;
+  try {
+    await llamarRpc(cfg, 'ace_empleado_cerrar_sesion', {p_token: token}, 8_000);
+  } catch {
+    // Best-effort logout; local token is always cleared
+  }
+}
+
+export async function empleadoMisPermisos(
+  cfg: CloudConfig,
+  token: string,
+): Promise<import('./types').PermisoNube[]> {
+  if (!token) return [];
+  const res = await llamarRpc<{
+    ok?: boolean;
+    permisos?: Array<Record<string, unknown>>;
+  }>(cfg, 'ace_empleado_mis_permisos', {p_token: token}, 12_000);
+  if (!res?.ok || !Array.isArray(res.permisos)) return [];
+  return res.permisos.map(normalizarPermiso);
+}
+
+export async function empleadoRegistrarPermisoNube(
+  cfg: CloudConfig,
+  token: string,
+  permiso: import('./types').PermisoNube,
+): Promise<import('./types').PermisoNube | null> {
+  const res = await llamarRpc<{ok?: boolean; permiso?: Record<string, unknown>}>(
+    cfg,
+    'ace_empleado_registrar_permiso',
+    {
+      p_token: token,
+      p_payload: {
+        id: permiso.id,
+        accion: permiso.pendienteAccion || (permiso.hora_fin ? 'FINALIZAR' : 'INICIAR'),
+        concepto_id: permiso.concepto_id || '',
+        fecha: permiso.fecha,
+        hora_inicio: permiso.hora_inicio,
+        hora_fin: permiso.hora_fin,
+        reg_inicio_uuid: permiso.reg_inicio_uuid,
+        reg_fin_uuid: permiso.reg_fin_uuid,
+        motivo: permiso.motivo,
+        justificante: permiso.justificante,
+      },
+    },
+    15_000,
+  );
+  return res?.permiso ? normalizarPermiso(res.permiso) : null;
 }
 
 export function normalizarConceptoPermiso(r: Record<string, unknown>): import('./types').ConceptoPermisoNube {
@@ -869,6 +985,24 @@ export async function adminGuardarEmpleado(
       p_clave: emp.clave,
       p_activo: emp.activo,
       p_marcaje_auto: emp.marcaje_auto !== false,
+    },
+    20_000,
+  );
+}
+
+export async function adminEstablecerClaveEmpleado(
+  cfg: CloudConfig,
+  session: import('./types').AdminSession,
+  numEmpleado: string,
+  claveNueva: string,
+): Promise<void> {
+  await llamarRpc(
+    cfg,
+    'ace_admin_establecer_clave_empleado',
+    {
+      p_admin_clave: session.adminClave,
+      p_num_empleado: numEmpleado,
+      p_clave_nueva: claveNueva,
     },
     20_000,
   );

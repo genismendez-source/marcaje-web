@@ -553,7 +553,7 @@ class AceCloudClient {
         return try {
             val uri = URI(url.trim())
             val host = uri.host?.lowercase() ?: return false
-            uri.scheme == "https" && (host == SUPABASE_HOST_FIJO || host.endsWith(".supabase.co"))
+            uri.scheme == "https" && host == SUPABASE_HOST_FIJO
         } catch (_: Exception) {
             false
         }

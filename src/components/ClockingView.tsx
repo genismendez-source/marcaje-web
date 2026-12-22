@@ -22,13 +22,8 @@ import {
   fmtHm,
   separarClaveEmpleado,
 } from '../ace/shifts';
-import {
-  esHashClaveSeguro,
-  formatFechaEs,
-  formatHoraEs,
-  tieneClaveAlmacenada,
-  verificarClaveEmpleado,
-} from '../ace/crypto';
+import {empleadoIniciarSesion, nubeConfigurada} from '../ace/cloud';
+import {formatFechaEs, formatHoraEs} from '../ace/crypto';
 import type {
   CloudConfig,
   ConceptoPermisoNube,
@@ -70,8 +65,9 @@ interface ClockingViewProps {
       justificante: string;
     },
   ) => {ok: true; registro: RegistroV3} | {ok: false; error: string};
+  equipoId?: string;
   onGoToCloud: () => void;
-  onEmpleadoAutenticado: (empKey: string) => void;
+  onEmpleadoAutenticado: (empKey: string, token?: string, permisosPropios?: PermisoNube[]) => void;
 }
 
 const SEGUNDOS_VISIBLES_RGPD = 20;
@@ -97,6 +93,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   onSincronizar,
   onCambiarEmpresa,
   onRegistrarMarcaje,
+  equipoId = '',
   onGoToCloud,
   onEmpleadoAutenticado,
 }) => {
@@ -110,6 +107,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
   const [conceptoPermisoId, setConceptoPermisoId] = useState('');
   const [motivoPermiso, setMotivoPermiso] = useState('');
   const [justificantePermiso, setJustificantePermiso] = useState('');
+  const [autenticando, setAutenticando] = useState(false);
   const [feedback, setFeedback] = useState<{
     tipo: 'ok' | 'error' | 'aviso';
     titulo: string;
@@ -242,7 +240,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
     cloudCfg.pausaComputaComoTrabajo,
   ]);
 
-  const validarAcceso = (): {ok: boolean; key: string} => {
+  const validarAcceso = async (): Promise<{ok: boolean; key: string}> => {
     setFeedback(null);
     if (!numLocalEfectivo.trim()) {
       setFeedback({
@@ -281,50 +279,66 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       });
       return {ok: false, key: ''};
     }
-    if (!tieneClaveAlmacenada(empleadoActual.clave)) {
+    if (esClaveJefe || !nubeConfigurada(cloudCfg)) {
       setDesbloqueadoKey(null);
       setFeedback({
         tipo: 'error',
-        titulo: esClaveJefe ? 'Sesión en modo __JEFE__ (solo lectura)' : 'Clave no sincronizada en la nube',
+        titulo: esClaveJefe ? 'Sesión en modo __JEFE__ (solo lectura)' : 'Nube no configurada',
         detalle: esClaveJefe
-          ? 'La conexión __JEFE__ no incluye claves de empleados ni permite fichar. Configura el cloud_secreto.json de la empresa (por ejemplo 002) en Nube y APK.'
-          : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su clave en ACE Windows y vuelve a sincronizar.',
+          ? 'La conexión __JEFE__ no permite fichar. Configura el cloud_secreto.json de la empresa en Nube y APK.'
+          : 'Configura la conexión con Supabase para verificar tu clave de forma segura en el servidor.',
       });
       return {ok: false, key: ''};
     }
-    if (!esHashClaveSeguro(empleadoActual.clave)) {
+
+    setAutenticando(true);
+    try {
+      const res = await empleadoIniciarSesion(cloudCfg, empKeyActual, clave, equipoId);
+      if (!res.ok || !res.token) {
+        setClave('');
+        setDesbloqueadoKey(null);
+        setFeedback({
+          tipo: 'error',
+          titulo:
+            res.code === 'SIN_CLAVE_SERVIDOR'
+              ? 'Clave pendiente de migrar al servidor'
+              : res.code === 'BLOQUEADO'
+                ? 'Acceso bloqueado temporalmente'
+                : 'Acceso denegado',
+          detalle: res.error || 'No se pudo verificar la identidad del empleado.',
+        });
+        return {ok: false, key: ''};
+      }
+      setDesbloqueadoKey(empKeyActual);
+      setSegundosRestantes(SEGUNDOS_VISIBLES_RGPD);
+      onEmpleadoAutenticado(empKeyActual, res.token, res.permisos);
+      return {ok: true, key: empKeyActual};
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const faltaV44 = /pgrst202|could not find/i.test(msg);
       setClave('');
       setDesbloqueadoKey(null);
       setFeedback({
         tipo: 'error',
-        titulo: 'Clave en formato antiguo no admitido',
-        detalle:
-          'Por seguridad ya no se admiten claves sin cifrar. Pide al administrador que actualice tu clave en Gestión → Empleados o en ACE Windows.',
+        titulo: faltaV44 ? 'Parche v4.4B pendiente en Supabase' : 'Error verificando en el servidor',
+        detalle: faltaV44
+          ? 'Aplica el parche v4.4B (Sesiones) desde Gestión → Integridad y Backup en Supabase SQL Editor.'
+          : 'Comprueba la conexión a Internet e inténtalo de nuevo.',
       });
       return {ok: false, key: ''};
+    } finally {
+      setAutenticando(false);
     }
-    if (!verificarClaveEmpleado(clave, empleadoActual.clave)) {
-      setClave('');
-      setDesbloqueadoKey(null);
-      setFeedback({
-        tipo: 'error',
-        titulo: 'Clave incorrecta',
-        detalle: 'La clave introducida no coincide con la registrada en ACE.',
-      });
-      return {ok: false, key: ''};
-    }
-    setDesbloqueadoKey(empKeyActual);
-    setSegundosRestantes(SEGUNDOS_VISIBLES_RGPD);
-    onEmpleadoAutenticado(empKeyActual);
-    return {ok: true, key: empKeyActual};
   };
 
-  const handleDesbloquear = (e: React.FormEvent) => {
+  const handleDesbloquear = async (e: React.FormEvent) => {
     e.preventDefault();
-    validarAcceso();
+    if (autenticando) return;
+    await validarAcceso();
   };
 
-  const handleFichar = (tipo: TipoRegistro) => {
+  const handleFichar = async (tipo: TipoRegistro) => {
+    if (autenticando) return;
     if (esModoJefe) {
       setFeedback({
         tipo: 'aviso',
@@ -341,7 +355,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       });
       return;
     }
-    const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : validarAcceso();
+    const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : await validarAcceso();
     if (!acceso.ok) return;
 
     const res = onRegistrarMarcaje(acceso.key, tipo);
@@ -373,8 +387,9 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
     });
   };
 
-  const handleFicharPermisoSalida = (e: React.FormEvent) => {
+  const handleFicharPermisoSalida = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (autenticando) return;
     if (esModoJefe) {
       setFeedback({
         tipo: 'aviso',
@@ -412,7 +427,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
       return;
     }
 
-    const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : validarAcceso();
+    const acceso = datosDesbloqueados ? {ok: true, key: empKeyActual} : await validarAcceso();
     if (!acceso.ok) return;
 
     const res = onRegistrarMarcaje(acceso.key, 'INICIO PAUSA', {
@@ -818,8 +833,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <button
               type="button"
-              disabled={!puedeEntrada}
-              onClick={() => handleFichar('ENTRADA')}
+              disabled={!puedeEntrada || autenticando}
+              onClick={() => void handleFichar('ENTRADA')}
               className="min-h-[60px] rounded-xl bg-emerald-700 text-white px-4 py-3.5 text-sm sm:text-base font-bold flex items-center justify-center gap-2 hover:bg-emerald-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               <LogIn className="w-5 h-5 shrink-0" />
@@ -828,8 +843,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
 
             <button
               type="button"
-              disabled={!puedeSalida}
-              onClick={() => handleFichar('SALIDA')}
+              disabled={!puedeSalida || autenticando}
+              onClick={() => void handleFichar('SALIDA')}
               className="min-h-[60px] rounded-xl bg-rose-700 text-white px-4 py-3.5 text-sm sm:text-base font-bold flex items-center justify-center gap-2 hover:bg-rose-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               <LogOut className="w-5 h-5 shrink-0" />
@@ -838,8 +853,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
 
             <button
               type="button"
-              disabled={!puedeInicioPausa}
-              onClick={() => handleFichar('INICIO PAUSA')}
+              disabled={!puedeInicioPausa || autenticando}
+              onClick={() => void handleFichar('INICIO PAUSA')}
               className="min-h-[52px] rounded-xl bg-amber-600 text-white px-4 py-3 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-amber-700 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               <Coffee className="w-4 h-4 shrink-0" />
@@ -848,8 +863,8 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
 
             <button
               type="button"
-              disabled={!puedeFinPausa}
-              onClick={() => handleFichar('FIN PAUSA')}
+              disabled={!puedeFinPausa || autenticando}
+              onClick={() => void handleFichar('FIN PAUSA')}
               className="min-h-[52px] rounded-xl bg-sky-700 text-white px-4 py-3 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-sky-800 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               <Play className="w-4 h-4 shrink-0" />

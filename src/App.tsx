@@ -6,6 +6,8 @@ import {
   descargarEventosLegados,
   descargarEventosV3,
   descubrirDesdeGithub,
+  empleadoCerrarSesion,
+  empleadoRegistrarPermisoNube,
   listarConceptosYPermisosNube,
   listarDispositivosV3,
   listarEmpleadosNube,
@@ -132,6 +134,7 @@ export default function App() {
 
   const syncLockRef = useRef(false);
   const syncRerunRef = useRef(false);
+  const empleadoTokenRef = useRef<string>('');
   const cloudCfgRef = useRef(cloudCfg);
   const registrosRef = useRef(registros);
   const correccionesRef = useRef(correcciones);
@@ -542,7 +545,10 @@ export default function App() {
           const pendientesPerm = workingPerms.filter((p) => p.pendienteAccion || p.subido === false);
           for (const pp of pendientesPerm) {
             try {
-              const canonico = await registrarPermisoEmpleadoNube(activeCfg, pp);
+              const tok = empleadoTokenRef.current;
+              const canonico = tok
+                ? await empleadoRegistrarPermisoNube(activeCfg, tok, pp)
+                : await registrarPermisoEmpleadoNube(activeCfg, pp);
               if (canonico) {
                 workingPerms = workingPerms.map((item) =>
                   item.id === pp.id || (pp.reg_inicio_uuid && item.reg_inicio_uuid === pp.reg_inicio_uuid)
@@ -1054,8 +1060,18 @@ export default function App() {
             onSincronizar={() => sincronizarNube(undefined, true)}
             onCambiarEmpresa={handleCambiarEmpresa}
             onRegistrarMarcaje={handleRegistrarMarcaje}
+            equipoId={identidad.equipo_id}
             onGoToCloud={() => setTab('nube')}
-            onEmpleadoAutenticado={(key) => setEmpleadoAutorizado(key)}
+            onEmpleadoAutenticado={(key, token, permisosPropios) => {
+              if (token) empleadoTokenRef.current = token;
+              setEmpleadoAutorizado(key);
+              if (permisosPropios && permisosPropios.length > 0) {
+                const merged = mergePermisos(permisosRef.current, permisosPropios);
+                permisosRef.current = merged;
+                setPermisos(merged);
+                guardarPermisos(merged);
+              }
+            }}
           />
         )}
 
@@ -1074,12 +1090,29 @@ export default function App() {
             puedeVerTodoAdmin={Boolean(adminSession)}
             empresaScopeAdmin={adminSession?.rol === 'EMPRESA' ? adminSession.empresaAlcance : null}
             puedeCorregir={Boolean(adminSession)}
+            equipoId={identidad.equipo_id}
             onSolicitarCorreccion={(info) => {
               setPrefillCorreccion(info);
               if (adminSession) setTab('gestion');
               else setMostrarModalGestion(true);
             }}
-            onAutorizarEmpleado={setEmpleadoAutorizado}
+            onAutorizarEmpleado={(key, token, permisosPropios) => {
+              if (!key) {
+                const oldTok = empleadoTokenRef.current;
+                empleadoTokenRef.current = '';
+                if (oldTok) void empleadoCerrarSesion(cloudCfgRef.current, oldTok);
+                setEmpleadoAutorizado(null);
+                return;
+              }
+              if (token) empleadoTokenRef.current = token;
+              setEmpleadoAutorizado(key);
+              if (permisosPropios && permisosPropios.length > 0) {
+                const merged = mergePermisos(permisosRef.current, permisosPropios);
+                permisosRef.current = merged;
+                setPermisos(merged);
+                guardarPermisos(merged);
+              }
+            }}
             onSincronizar={() =>
               adminSession ? refrescarPanelAdmin() : sincronizarNube(undefined, true)
             }
