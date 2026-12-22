@@ -1112,7 +1112,11 @@ def _nube_sync_conceptos_y_permisos():
             "justificante": p["justificante"],
         }
         try:
-            rem = nube_ace.registrar_permiso_empleado(payload)
+            tok_ses = _emp_cloud_token.get("token") if _emp_cloud_token.get("num") == p["num_empleado"] else ""
+            if tok_ses and hasattr(nube_ace, "empleado_registrar_permiso"):
+                rem = nube_ace.empleado_registrar_permiso(tok_ses, payload)
+            else:
+                rem = nube_ace.registrar_permiso_empleado(payload)
             if isinstance(rem, dict):
                 rem_n = _norm_permiso(rem)
                 with closing(abrir_bd()) as conn:
@@ -1508,11 +1512,94 @@ def registrar_auditoria(usuario, accion, detalle):
         log.error("Error al registrar auditoria: %s", e)
 
 
+_emp_cloud_token = {"num": "", "token": ""}
+_ultimo_error_login_emp = ""
+
+
+def _guardar_permisos_propios_sqlite(num_emp, permisos_remotos):
+    if not num_emp or not isinstance(permisos_remotos, list):
+        return
+    try:
+        with closing(abrir_bd()) as conn:
+            conn.execute("DELETE FROM permisos WHERE num_empleado = ? AND subido = 1 AND accion_pendiente = ''", (num_emp,))
+            for raw in permisos_remotos:
+                if not isinstance(raw, dict):
+                    continue
+                p = _norm_permiso(raw)
+                conn.execute(
+                    "INSERT OR REPLACE INTO permisos ("
+                    "id, empresa, num_empleado, concepto_id, concepto_codigo, concepto_nombre, computo, "
+                    "fecha, hora_inicio, hora_fin, reg_inicio_uuid, reg_fin_uuid, motivo, justificante, "
+                    "estado, origen, aprobado_por, creado_utc, actualizado, subido, accion_pendiente"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        p["id"], p["empresa"], p["num_empleado"], p["concepto_id"], p["concepto_codigo"],
+                        p["concepto_nombre"], p["computo"], p["fecha"], p["hora_inicio"], p["hora_fin"],
+                        p["reg_inicio_uuid"], p["reg_fin_uuid"], p["motivo"], p["justificante"],
+                        p["estado"], p["origen"], p["aprobado_por"], p["creado_utc"], p["actualizado"], 1, "",
+                    ),
+                )
+            conn.commit()
+    except Exception:
+        log.exception("_guardar_permisos_propios_sqlite")
+
+
+def _cerrar_token_empleado_nube():
+    global _emp_cloud_token
+    old_tok = _emp_cloud_token.get("token", "")
+    _emp_cloud_token = {"num": "", "token": ""}
+    if old_tok and nube_ace is not None and hasattr(nube_ace, "empleado_cerrar_sesion"):
+        threading.Thread(target=nube_ace.empleado_cerrar_sesion, args=(old_tok,), daemon=True).start()
+
+
 def comprobar_clave_empleado(num, clave):
-    """Devuelve 'ok', 'mal', 'bloqueado', 'sin_clave' o 'formato_inseguro'."""
+    """Devuelve 'ok', 'mal', 'bloqueado', 'bloqueado_nube', 'sin_clave', 'sin_clave_servidor',
+    'falta_v44b', 'sin_conexion' o 'formato_inseguro'."""
+    global _emp_cloud_token, _ultimo_error_login_emp
+    _ultimo_error_login_emp = ""
     emp = empleados_db.get(num)
     if not emp or not emp.get("clave"):
         return "sin_clave"
+
+    if (
+        nube_ace is not None
+        and nube_ace.activo
+        and not ES_MODO_JEFE
+        and hasattr(nube_ace, "empleado_iniciar_sesion")
+    ):
+        try:
+            hw = ""
+            try:
+                hw = codigo_solicitud_equipo()
+            except Exception:
+                hw = ""
+            res = nube_ace.empleado_iniciar_sesion(num, clave, hw)
+            if isinstance(res, dict) and res.get("ok") and res.get("token"):
+                _emp_cloud_token = {"num": num, "token": str(res["token"])}
+                _guardar_permisos_propios_sqlite(num, res.get("permisos") or [])
+                _limpiar_fallos(("emp", num))
+                return "ok"
+            code = str((res or {}).get("code") or "")
+            _ultimo_error_login_emp = str((res or {}).get("error") or "")
+            if code == "SIN_CLAVE_SERVIDOR":
+                return "sin_clave_servidor"
+            if code == "BLOQUEADO":
+                return "bloqueado_nube"
+            return "mal"
+        except RuntimeError as e:
+            txt = str(e)
+            if "pgrst202" in txt.lower() or "could not find" in txt.lower():
+                _ultimo_error_login_emp = "Aplica el parche v4.4B (Sesiones) en Supabase SQL Editor."
+                return "falta_v44b"
+            _ultimo_error_login_emp = nube_ace.extraer_mensaje_error(e)
+            return "sin_conexion"
+        except Exception as e:
+            _ultimo_error_login_emp = str(e)
+            return "sin_conexion"
+
+    if emp.get("clave") == "__SERVER_AUTH__":
+        _ultimo_error_login_emp = "Esta cuenta requiere conexión con Supabase para verificar su clave."
+        return "sin_conexion"
     if not es_hash_clave(emp["clave"]):
         return "formato_inseguro"
     bloq, _ = _bloqueado(("emp", num))
@@ -2077,7 +2164,7 @@ def cargar_empleados():
     migrado = False
     for emp in empleados_db.values():
         clave = emp.get("clave", "")
-        if clave and not es_hash_clave(clave):
+        if clave and clave != "__SERVER_AUTH__" and not es_hash_clave(clave):
             emp["clave"] = hash_clave(str(clave))
             emp["actualizado"] = utc_ahora_iso()
             migrado = True
@@ -5702,7 +5789,25 @@ def validar_autenticacion_empleado(num_emp):
     res = comprobar_clave_empleado(num_emp, clave)
     if res == "ok":
         return True
-    if res == "formato_inseguro":
+    if res == "sin_clave_servidor":
+        messagebox.showerror(
+            "Clave pendiente de migrar al servidor",
+            _ultimo_error_login_emp or
+            "Tu clave aún no está migrada al servidor.\n"
+            "Solicite al administrador que la actualice en Gestionar empleados.")
+    elif res == "bloqueado_nube":
+        messagebox.showerror(
+            "Acceso bloqueado temporalmente",
+            _ultimo_error_login_emp or "Demasiados intentos fallidos. Espera unos minutos.")
+    elif res == "falta_v44b":
+        messagebox.showerror(
+            "Parche v4.4B pendiente en Supabase",
+            _ultimo_error_login_emp or "Aplica el parche v4.4B (Sesiones) en Supabase SQL Editor.")
+    elif res == "sin_conexion":
+        messagebox.showerror(
+            "Sin conexión con el servidor",
+            _ultimo_error_login_emp or "Comprueba la conexión a Internet e inténtalo de nuevo.")
+    elif res == "formato_inseguro":
         messagebox.showerror(
             "Clave antigua no admitida",
             "Por seguridad, la clave de este empleado no está en formato cifrado (pbkdf2).\n"
@@ -5804,7 +5909,7 @@ _cloud_admin_session = None  # {"clave": ..., "rol": ..., "empresa_alcance": ...
 SEGUNDOS_DATOS_VISIBLES = 20
 
 
-def _ocultar_datos(refrescar=True):
+def _ocultar_datos(refrescar=True, cerrar_token=True):
     """Oculta los datos personales y cancela el temporizador de ocultación."""
     global _num_desbloqueado, _id_ocultar_datos
     if _id_ocultar_datos is not None:
@@ -5814,6 +5919,8 @@ def _ocultar_datos(refrescar=True):
             pass
         _id_ocultar_datos = None
     _num_desbloqueado = None
+    if cerrar_token:
+        _cerrar_token_empleado_nube()
     if refrescar:
         buscar_empleado_fichaje()
 
@@ -5826,7 +5933,7 @@ def verificar_clave_y_mostrar_datos(event=None):
         return
     if not validar_autenticacion_empleado(num):    # reutiliza los mensajes y el bloqueo persistente
         return
-    _ocultar_datos(refrescar=False)
+    _ocultar_datos(refrescar=False, cerrar_token=False)
     _num_desbloqueado = num
     buscar_empleado_fichaje()
     _id_ocultar_datos = ventana.after(SEGUNDOS_DATOS_VISIBLES * 1000, _ocultar_datos)
@@ -7025,18 +7132,85 @@ def abrir_gestor_empleados():
         if not guardar_base_empleados():
             cargar_empleados()
             return
+        migrado_nube = False
+        if (
+            nueva
+            and nube_ace is not None
+            and nube_ace.activo
+            and not ES_MODO_JEFE
+            and _cloud_admin_session is not None
+            and hasattr(nube_ace, "admin_establecer_clave_empleado")
+        ):
+            try:
+                nube_ace.admin_establecer_clave_empleado(_cloud_admin_session["clave"], n, nueva)
+                empleados_db[n]["clave"] = "__SERVER_AUTH__"
+                guardar_base_empleados()
+                migrado_nube = True
+            except Exception as e_mig:
+                log.warning("Clave guardada en local pero no migrada a servidor para %s: %s", n, e_mig)
+                messagebox.showwarning(
+                    "Clave no migrada a la nube",
+                    f"El empleado se guardó en local, pero no se pudo actualizar su clave en el servidor:\n"
+                    f"{nube_ace.extraer_mensaje_error(e_mig)}",
+                    parent=vent_admin,
+                )
         nube_disparar(forzar_empleados=True)
         registrar_auditoria("Admin", "MODIFICAR_EMPLEADO", f"Modificado/Creado empleado {n} (empresa {cod_emp} - {nombre_empresa(cod_emp)})")
         log.info("Empleado %s guardado/modificado por el administrador.", n)
-        messagebox.showinfo("Éxito", "Empleado guardado correctamente.", parent=vent_admin)
+        msg_ok = (
+            "Empleado guardado y clave protegida en el servidor (bcrypt)."
+            if migrado_nube
+            else "Empleado guardado correctamente."
+        )
+        messagebox.showinfo("Éxito", msg_ok, parent=vent_admin)
         e_pwd.delete(0, tk.END)
         actualizar_lista_combo()
         combo_empleados.set(f"{n_local} - {nom}")
         cargar_en_formulario(n)
         buscar_empleado_fichaje()
 
+    def migrar_clave_nube_actual():
+        if ES_MODO_JEFE:
+            messagebox.showwarning("Solo lectura", "Modo JEFE no permite cambiar claves.", parent=vent_admin)
+            return
+        if nube_ace is None or not nube_ace.activo:
+            messagebox.showwarning("Nube no disponible", "Conecta Supabase antes de migrar la clave al servidor.", parent=vent_admin)
+            return
+        n_local = e_num.get().strip()
+        if not empresa_gestor() or not n_local:
+            messagebox.showwarning("Empleado requerido", "Selecciona un empleado primero.", parent=vent_admin)
+            return
+        nueva = e_pwd.get().strip()
+        if not 8 <= len(nueva) <= 15:
+            messagebox.showwarning(
+                "Clave requerida",
+                "Escribe la contraseña del empleado (8 a 15 caracteres) en el campo Clave antes de migrarla al servidor.",
+                parent=vent_admin,
+            )
+            return
+        sesion = _obtener_sesion_admin_nube(vent_admin)
+        if not sesion:
+            return
+        n = clave_empleado(empresa_gestor(), n_local)
+        try:
+            nube_ace.admin_establecer_clave_empleado(sesion["clave"], n, nueva)
+            if n in empleados_db:
+                empleados_db[n]["clave"] = "__SERVER_AUTH__"
+                empleados_db[n]["actualizado"] = utc_ahora_iso()
+                guardar_base_empleados()
+            e_pwd.delete(0, tk.END)
+            messagebox.showinfo(
+                "Clave migrada",
+                f"La clave de {n} ya está protegida en el servidor (bcrypt v4.4B).",
+                parent=vent_admin,
+            )
+        except Exception as e_mig:
+            messagebox.showerror("Error migrando clave", nube_ace.extraer_mensaje_error(e_mig), parent=vent_admin)
+
     tk.Button(cuerpo, text="GUARDAR CAMBIOS", bg="#4CAF50", fg="white",
               font=("Segoe UI", 10, "bold"), command=guardar).pack(fill="x", pady=(10, 4))
+    tk.Button(cuerpo, text="🔒 Migrar clave al servidor (Nube v4.4B)", bg="#0F3D6E", fg="white",
+              font=("Segoe UI", 8, "bold"), cursor="hand2", command=migrar_clave_nube_actual).pack(fill="x", pady=(0, 6))
 
     def tras_cambiar_empresas():
         try:

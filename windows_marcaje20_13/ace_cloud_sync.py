@@ -604,6 +604,26 @@ class ConectorNubeACE:
         except Exception:
             pass
 
+    def empleado_mis_permisos(self, token):
+        if not self.activo or not token:
+            return []
+        res = self._rpc("ace_empleado_mis_permisos", {"p_token": str(token)}, timeout=12.0) or {}
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("permisos"), list):
+            return res["permisos"]
+        return []
+
+    def empleado_registrar_permiso(self, token, payload):
+        if not self.activo or not token:
+            return None
+        res = self._rpc(
+            "ace_empleado_registrar_permiso",
+            {"p_token": str(token), "p_payload": payload},
+            timeout=15.0,
+        ) or {}
+        if isinstance(res, dict):
+            return res.get("permiso")
+        return None
+
     def admin_obtener_panel(self, admin_clave, empresa_filtro=None):
         return self._rpc(
             "ace_admin_obtener_panel",
