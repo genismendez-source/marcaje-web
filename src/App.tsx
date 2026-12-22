@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Clock, Cloud, History, Lock, RefreshCw, SlidersHorizontal, WifiOff} from 'lucide-react';
 import {
   adminListarEventos,
@@ -80,10 +80,17 @@ import {
 import {AdminSessionModal} from './components/AdminSessionModal';
 import {AdminUnlockModal} from './components/AdminUnlockModal';
 import {ClockingView} from './components/ClockingView';
-import {CloudAndApkView} from './components/CloudAndApkView';
-import {HistoryView} from './components/HistoryView';
-import {ManagementView} from './components/ManagementView';
 import {PWAInstallButton} from './components/PWAInstallButton';
+
+const CloudAndApkView = lazy(() =>
+  import('./components/CloudAndApkView').then((m) => ({default: m.CloudAndApkView})),
+);
+const HistoryView = lazy(() =>
+  import('./components/HistoryView').then((m) => ({default: m.HistoryView})),
+);
+const ManagementView = lazy(() =>
+  import('./components/ManagementView').then((m) => ({default: m.ManagementView})),
+);
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 
 type TabId = 'fichar' | 'consultar' | 'gestion' | 'nube';
@@ -1076,7 +1083,8 @@ export default function App() {
         )}
 
         {activeTab === 'consultar' && (
-          <HistoryView
+          <Suspense fallback={<div className="py-12 text-center text-sm text-slate-500">Cargando consultas…</div>}>
+            <HistoryView
             cloudCfg={cloudCfg}
             empresas={empresas}
             empleados={empleados}
@@ -1117,11 +1125,13 @@ export default function App() {
               adminSession ? refrescarPanelAdmin() : sincronizarNube(undefined, true)
             }
             sincronizando={sincronizando}
-          />
+            />
+          </Suspense>
         )}
 
         {activeTab === 'gestion' && !bloqueadoParaEmpleado && adminSession && (
-          <ManagementView
+          <Suspense fallback={<div className="py-12 text-center text-sm text-slate-500">Cargando gestión…</div>}>
+            <ManagementView
             session={adminSession}
             cloudCfgAdmin={cloudCfgAdmin}
             identidad={identidad}
@@ -1150,11 +1160,13 @@ export default function App() {
               setPrefillCorreccion(null);
               setTab('fichar');
             }}
-          />
+            />
+          </Suspense>
         )}
 
         {activeTab === 'nube' && !bloqueadoParaEmpleado && (
-          <CloudAndApkView
+          <Suspense fallback={<div className="py-12 text-center text-sm text-slate-500">Cargando configuración…</div>}>
+            <CloudAndApkView
             cloudCfg={cloudCfg}
             identidad={identidad}
             dispositivos={dispositivos}
@@ -1173,7 +1185,8 @@ export default function App() {
             onGuardarModoEmpleado={handleActualizarModoEmpleado}
             onBloquearAhora={handleBloquearAhora}
             onAbrirGestion={abrirPestanaGestion}
-          />
+            />
+          </Suspense>
         )}
 
         {bloqueadoParaEmpleado && (
