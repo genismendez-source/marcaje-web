@@ -1,7 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {Check, Copy, Download, Eye, EyeOff, KeyRound, ShieldCheck, X} from 'lucide-react';
 import {
-  adminBootstrapEmpresa,
   adminEstadoAcceso,
   adminVerificarAcceso,
   descubrirDesdeGithub,
@@ -214,25 +213,9 @@ export const AdminSessionModal: React.FC<AdminSessionModalProps> = ({
       }
 
       if (!st.empresa_admin_configurado) {
-        if (claveAdmin.trim().length < 6) {
-          setError('La nueva contraseña de administrador debe tener al menos 6 caracteres.');
-          return;
-        }
-        if (claveAdmin.trim() !== claveConfirm.trim()) {
-          setError('Las dos contraseñas de administrador no coinciden.');
-          return;
-        }
-        const session = await adminBootstrapEmpresa(cfgEmp, claveAdmin.trim());
-        if (
-          !cloudCfg.claveId.trim() ||
-          !cloudCfg.secreto.trim() ||
-          ['__JEFE__', '__SUPER__'].includes(cloudCfg.claveId.trim().toUpperCase())
-        ) {
-          onUpdateCloudCfg(cfgEmp);
-        }
-        setClaveAdmin('');
-        setClaveConfirm('');
-        onAuthenticated(session);
+        setError(
+          'Esta empresa aún no tiene contraseña de administrador web. Pide al Superusuario (__SUPER__) que la configure desde Gestión → Empresas.',
+        );
         return;
       }
 
@@ -388,9 +371,10 @@ export const AdminSessionModal: React.FC<AdminSessionModalProps> = ({
               </div>
 
               {esBootstrapEmpresa && (
-                <div className="rounded-xl bg-sky-50 border border-sky-200 p-3 text-xs text-sky-950">
-                  Esta empresa aún no tiene contraseña de administrador web. Crea ahora la primera
-                  contraseña de administración (mínimo 6 caracteres).
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-950">
+                  Esta empresa aún no tiene contraseña de administrador web. Por seguridad, debe
+                  configurarla el Superusuario (<strong>__SUPER__</strong>) con al menos 12
+                  caracteres.
                 </div>
               )}
             </>

@@ -19,7 +19,7 @@ export function esUrlSupabaseValida(url: string): boolean {
     if (parsed.protocol !== 'https:' || !host || parsed.username || parsed.password) {
       return false;
     }
-    return host === SUPABASE_HOST_FIJO || host.endsWith('.supabase.co');
+    return host === SUPABASE_HOST_FIJO;
   } catch {
     return false;
   }

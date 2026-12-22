@@ -183,6 +183,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_correcciones_evento_uuid ON public.correcci
 -- 2. Credencial inicial de SUPERUSUARIO (__SUPER__)
 -- IMPORTANTE: Sustituye PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar.
 -- Si ya existe __SUPER__, esta sentencia NO la sobrescribe.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public._ace_admin_credenciales WHERE rol = '__SUPER__') THEN
+    RAISE EXCEPTION 'Debes configurar una clave segura propia para __SUPER__ (mínimo 12 caracteres) sustituyendo PON_AQUI_TU_SECRETO_SUPER_SEGURO antes de ejecutar este script.';
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS public._ace_admin_intentos (
+  clave TEXT PRIMARY KEY,
+  intentos INTEGER NOT NULL DEFAULT 0,
+  bloqueado_hasta TIMESTAMPTZ,
+  actualizado TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE public._ace_admin_intentos ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public._ace_admin_intentos FROM PUBLIC, anon, authenticated;
+
 INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta)
 VALUES (
   '__SUPER__',
@@ -252,7 +268,17 @@ DECLARE
   v_sec TEXT := btrim(COALESCE(p_secreto, ''));
   v_adm TEXT := btrim(COALESCE(p_admin_clave, ''));
   v_hash TEXT;
+  v_intento public._ace_admin_intentos%ROWTYPE;
+  v_clave_lim TEXT := 'ADM:' || COALESCE(NULLIF(upper(btrim(COALESCE(p_clave_id, ''))), ''), 'ANON');
+  v_intentos_nuevo INTEGER := 0;
+  v_bloq_min INTEGER := 0;
 BEGIN
+  SELECT * INTO v_intento FROM public._ace_admin_intentos WHERE clave = v_clave_lim LIMIT 1;
+  IF FOUND AND v_intento.bloqueado_hasta IS NOT NULL AND v_intento.bloqueado_hasta > now() THEN
+    RAISE EXCEPTION 'Demasiados intentos fallidos. Espera hasta % UTC para volver a intentarlo.',
+      to_char(v_intento.bloqueado_hasta AT TIME ZONE 'UTC', 'HH24:MI:SS');
+  END IF;
+
   IF v_cid = '__SUPER__' THEN
     SELECT secreto_hash INTO v_hash
     FROM public._ace_admin_credenciales
@@ -264,10 +290,24 @@ BEGIN
 
     IF (v_sec <> '' AND crypt(v_sec, v_hash) = v_hash)
        OR (v_adm <> '' AND crypt(v_adm, v_hash) = v_hash) THEN
+      DELETE FROM public._ace_admin_intentos WHERE clave = v_clave_lim;
       RETURN QUERY SELECT '__SUPER__'::TEXT, NULL::TEXT;
       RETURN;
     END IF;
 
+    v_intentos_nuevo := COALESCE(v_intento.intentos, 0) + 1;
+    v_bloq_min := CASE WHEN v_intentos_nuevo >= 10 THEN 60 WHEN v_intentos_nuevo >= 5 THEN 15 ELSE 0 END;
+    INSERT INTO public._ace_admin_intentos (clave, intentos, bloqueado_hasta, actualizado)
+    VALUES (
+      v_clave_lim,
+      v_intentos_nuevo,
+      CASE WHEN v_bloq_min > 0 THEN now() + make_interval(mins => v_bloq_min) ELSE NULL END,
+      now()
+    )
+    ON CONFLICT (clave) DO UPDATE SET
+      intentos = EXCLUDED.intentos,
+      bloqueado_hasta = EXCLUDED.bloqueado_hasta,
+      actualizado = now();
     RAISE EXCEPTION 'Secreto de Superusuario incorrecto.';
   END IF;
 
@@ -288,9 +328,23 @@ BEGIN
   END IF;
 
   IF v_adm = '' OR crypt(v_adm, v_hash) <> v_hash THEN
+    v_intentos_nuevo := COALESCE(v_intento.intentos, 0) + 1;
+    v_bloq_min := CASE WHEN v_intentos_nuevo >= 10 THEN 60 WHEN v_intentos_nuevo >= 5 THEN 15 ELSE 0 END;
+    INSERT INTO public._ace_admin_intentos (clave, intentos, bloqueado_hasta, actualizado)
+    VALUES (
+      v_clave_lim,
+      v_intentos_nuevo,
+      CASE WHEN v_bloq_min > 0 THEN now() + make_interval(mins => v_bloq_min) ELSE NULL END,
+      now()
+    )
+    ON CONFLICT (clave) DO UPDATE SET
+      intentos = EXCLUDED.intentos,
+      bloqueado_hasta = EXCLUDED.bloqueado_hasta,
+      actualizado = now();
     RAISE EXCEPTION 'Contraseña de administrador de empresa incorrecta.';
   END IF;
 
+  DELETE FROM public._ace_admin_intentos WHERE clave = v_clave_lim;
   RETURN QUERY SELECT 'EMPRESA'::TEXT, v_cid;
 END;
 $$;
@@ -538,29 +592,8 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
-DECLARE
-  v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
-  v_nueva TEXT := btrim(COALESCE(p_admin_clave_nueva, ''));
 BEGIN
-  IF v_cid = '' OR v_cid IN ('__SUPER__', '__JEFE__') THEN
-    RAISE EXCEPTION 'Código de empresa no válido para alta de administrador.';
-  END IF;
-  IF length(v_nueva) < 6 THEN
-    RAISE EXCEPTION 'La contraseña de administrador debe tener al menos 6 caracteres.';
-  END IF;
-
-  PERFORM public._ace_validar_empresa_nube(v_cid, btrim(COALESCE(p_secreto, '')));
-
-  IF EXISTS (SELECT 1 FROM public._ace_admin_credenciales WHERE rol = v_cid) THEN
-    RAISE EXCEPTION 'Esta empresa ya tiene administrador configurado. Inicia sesión o pide al Superusuario que la restablezca.';
-  END IF;
-
-  INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta, actualizado)
-  VALUES (v_cid, crypt(v_nueva, gen_salt('bf', 10)), 'Administrador ' || v_cid, now());
-
-  PERFORM public._ace_registrar_auditoria_sql(v_cid, 'ADMIN:' || v_cid, 'ALTA_ADMIN_EMPRESA', 'Activación inicial de administrador web');
-
-  RETURN jsonb_build_object('ok', true, 'rol', 'EMPRESA', 'empresa', v_cid);
+  RAISE EXCEPTION 'El alta inicial de administrador de empresa está deshabilitada por seguridad. Debe crearla el Superusuario (__SUPER__).';
 END;
 $$;
 
@@ -621,8 +654,8 @@ BEGIN
   IF v_rol <> '__SUPER__' AND v_target <> v_alc THEN
     RAISE EXCEPTION 'Solo puedes cambiar la contraseña de tu propia empresa.';
   END IF;
-  IF length(v_nueva) < 6 THEN
-    RAISE EXCEPTION 'La contraseña debe tener al menos 6 caracteres.';
+  IF length(v_nueva) < 12 THEN
+    RAISE EXCEPTION 'La contraseña debe tener al menos 12 caracteres.';
   END IF;
 
   INSERT INTO public._ace_admin_credenciales (rol, secreto_hash, nombre_etiqueta, actualizado)
@@ -811,65 +844,17 @@ BEGIN
       AND (empresa IS NULL OR btrim(empresa) = '');
   END IF;
 
-  IF v_tipo IN ('PERPETUA', 'PERMANENTE', 'ILIMITADA') OR v_exp_raw = '' THEN
-    v_exp := NULL;
-  ELSIF v_exp_raw ~ '^\d{4}-\d{2}-\d{2}$' THEN
-    v_exp := v_exp_raw::DATE;
-  ELSIF v_exp_raw ~ '^\d{2}/\d{2}/\d{4}$' THEN
-    v_exp := to_date(v_exp_raw, 'DD/MM/YYYY');
-  ELSE
-    v_exp := NULL;
-  END IF;
-
-  SELECT * INTO v_actual FROM public._ace_licencias_empresa WHERE empresa = v_emp LIMIT 1;
-  v_tiene_actual := FOUND;
-
-  -- Si __SUPER__ suspendió manualmente la empresa, no la reactivamos desde el PC.
-  IF v_tiene_actual AND upper(COALESCE(v_actual.estado, '')) = 'SUSPENDIDA' THEN
-    RETURN jsonb_build_object('ok', true, 'omitida', 'SUSPENDIDA_MANUAL', 'licencia', public._ace_evaluar_licencia_empresa(v_emp));
-  END IF;
-
-  INSERT INTO public._ace_licencias_empresa (
-    empresa, estado, fecha_inicio, fecha_expira, dias_gracia, max_empleados,
-    permitir_web, permitir_movil, permitir_auto_marcaje, titular, nif, notas, actualizado
-  )
-  VALUES (
-    v_emp,
-    'ACTIVA',
-    CURRENT_DATE,
-    v_exp,
-    15,
-    v_max_emp,
-    true,
-    true,
-    true,
-    v_titular,
-    v_nif,
-    'Sincronizada desde Windows' || CASE WHEN v_hw <> '' THEN ' (' || v_hw || ')' ELSE '' END,
-    now()
-  )
-  ON CONFLICT (empresa) DO UPDATE SET
-    estado = 'ACTIVA',
-    fecha_expira = EXCLUDED.fecha_expira,
-    max_empleados = CASE WHEN EXCLUDED.max_empleados > 0 THEN EXCLUDED.max_empleados ELSE public._ace_licencias_empresa.max_empleados END,
-    titular = COALESCE(NULLIF(EXCLUDED.titular, ''), public._ace_licencias_empresa.titular),
-    nif = COALESCE(NULLIF(EXCLUDED.nif, ''), public._ace_licencias_empresa.nif),
-    notas = CASE
-      WHEN btrim(COALESCE(public._ace_licencias_empresa.notas, '')) = ''
-        OR public._ace_licencias_empresa.notas LIKE 'Sincronizada desde Windows%'
-      THEN EXCLUDED.notas
-      ELSE public._ace_licencias_empresa.notas
-    END,
-    actualizado = now();
-
+  -- Por seguridad, el PC no puede auto-activarse ni extender su licencia en _ace_licencias_empresa
+  -- sin verificación criptográfica Ed25519 en el servidor. Solo se registra la telemetría
+  -- para que el Superusuario (__SUPER__) la revise e importe desde Gestión → Licencias.
   PERFORM public._ace_registrar_auditoria_sql(
     v_emp,
     'PC:' || COALESCE(NULLIF(v_hw, ''), v_emp),
-    'SYNC_LICENCIA_PC',
-    'Tipo=' || v_tipo || COALESCE(', Expira=' || v_exp::TEXT, ', Perpetua')
+    'TELEMETRIA_LICENCIA_PC',
+    'Tipo=' || v_tipo || COALESCE(', Expira=' || NULLIF(v_exp_raw, ''), ', Perpetua')
   );
 
-  RETURN jsonb_build_object('ok', true, 'licencia', public._ace_evaluar_licencia_empresa(v_emp));
+  RETURN jsonb_build_object('ok', true, 'solo_telemetria', true, 'licencia', public._ace_evaluar_licencia_empresa(v_emp));
 END;
 $$;
 
@@ -2738,15 +2723,15 @@ CREATE TRIGGER trg_ace_validar_licencia_correccion
   FOR EACH ROW
   EXECUTE FUNCTION public._ace_trg_validar_licencia_correccion();
 
--- Permisos de ejecución para el cliente anon de la PWA
-REVOKE ALL ON FUNCTION public._ace_validar_empresa_nube(TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_resolver_admin(TEXT, TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_registrar_auditoria_sql(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_ejecutar_auto_marcaje_interno(TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_evaluar_licencia_empresa(TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_exigir_gestion_licencia(TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_trg_validar_licencia_registro() FROM PUBLIC;
-REVOKE ALL ON FUNCTION public._ace_trg_validar_licencia_correccion() FROM PUBLIC;
+-- Permisos de ejecución: revocar funciones internas de PUBLIC, anon y authenticated
+REVOKE ALL ON FUNCTION public._ace_validar_empresa_nube(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_resolver_admin(TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_registrar_auditoria_sql(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_ejecutar_auto_marcaje_interno(TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_evaluar_licencia_empresa(TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_exigir_gestion_licencia(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_trg_validar_licencia_registro() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._ace_trg_validar_licencia_correccion() FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.ace_admin_estado_acceso(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ace_admin_bootstrap_empresa(TEXT, TEXT, TEXT) TO anon, authenticated;

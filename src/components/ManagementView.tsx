@@ -462,8 +462,8 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     ev.preventDefault();
     setAvisoGlobal(null);
     const target = esSuper ? emprAdminTarget.trim().toUpperCase() : session.empresaAlcance || '';
-    if (!target || emprAdminPass.trim().length < 6) {
-      setAvisoGlobal({tipo: 'error', texto: 'Indica destino y una contraseña de mínimo 6 caracteres.'});
+    if (!target || emprAdminPass.trim().length < 12) {
+      setAvisoGlobal({tipo: 'error', texto: 'Indica destino y una contraseña de mínimo 12 caracteres.'});
       return;
     }
     setOcupado(true);
@@ -2266,7 +2266,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                   )}
                   <div className={esSuper ? 'sm:col-span-4' : 'sm:col-span-5'}>
                     <label htmlFor="adm-pass-new" className="block text-xs font-semibold text-slate-700 mb-1">
-                      Nueva contraseña (mín. 6 caracteres)
+                      Nueva contraseña (mín. 12 caracteres)
                     </label>
                     <input
                       id="adm-pass-new"
@@ -3962,6 +3962,32 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     <Download className="w-4 h-4" />
                     <span>Descargar Windows (marcaje20_13.zip)</span>
                   </a>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const resp = await fetch(`${import.meta.env.BASE_URL}supabase_seguridad_v4_2.sql`, {
+                          cache: 'no-store',
+                        });
+                        if (!resp.ok) throw new Error('No se pudo cargar el parche SQL.');
+                        const txt = await resp.text();
+                        await copiarTextoSeguro(txt);
+                        setAvisoGlobal({
+                          tipo: 'ok',
+                          texto: 'Parche seguridad v4.2 copiado. Pégalo en Supabase → SQL Editor y pulsa Run.',
+                        });
+                      } catch (err) {
+                        setAvisoGlobal({
+                          tipo: 'error',
+                          texto: err instanceof Error ? err.message : 'No se pudo copiar el parche SQL.',
+                        });
+                      }
+                    }}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Copiar parche seguridad v4.2</span>
+                  </button>
                 </div>
 
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
