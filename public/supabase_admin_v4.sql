@@ -2044,8 +2044,9 @@ AS $$
 DECLARE
   v_cid TEXT := upper(btrim(COALESCE(p_clave_id, '')));
   v_es_global BOOLEAN := (v_cid IN ('__JEFE__', '__SUPER__'));
+  v_es_super BOOLEAN := (v_cid = '__SUPER__');
 BEGIN
-  IF v_cid = '__SUPER__' THEN
+  IF v_es_super THEN
     PERFORM 1 FROM public._ace_resolver_admin(p_clave_id, p_secreto, p_secreto);
   ELSE
     PERFORM public._ace_validar_empresa_nube(v_cid, btrim(COALESCE(p_secreto, '')));
@@ -2059,7 +2060,26 @@ BEGIN
     ), '[]'::jsonb),
     'permisos', COALESCE((
       SELECT jsonb_agg(t) FROM (
-        SELECT p.*
+        SELECT
+          p.id,
+          p.empresa,
+          p.num_empleado,
+          p.concepto_id,
+          p.concepto_codigo,
+          p.concepto_nombre,
+          p.computo,
+          p.fecha,
+          p.hora_inicio,
+          p.hora_fin,
+          p.reg_inicio_uuid,
+          p.reg_fin_uuid,
+          CASE WHEN v_es_super THEN p.motivo ELSE '' END AS motivo,
+          CASE WHEN v_es_super THEN p.justificante ELSE '' END AS justificante,
+          p.estado,
+          p.origen,
+          CASE WHEN v_es_super THEN p.aprobado_por ELSE '' END AS aprobado_por,
+          p.creado_utc,
+          p.actualizado
         FROM public._ace_permisos p
         WHERE v_es_global OR p.empresa = v_cid
         ORDER BY p.creado_utc DESC
@@ -2102,6 +2122,8 @@ DECLARE
   v_aprobado_por TEXT := '';
   v_pre_id UUID;
   v_lic JSONB;
+  v_reg_ref TEXT := '';
+  v_equipo_reg TEXT := '';
 BEGIN
   IF v_cid = '' OR v_cid IN ('__JEFE__', '__SUPER__') THEN
     RAISE EXCEPTION 'Solo las credenciales de empresa permiten registrar permisos desde el terminal.';
@@ -2125,6 +2147,32 @@ BEGIN
     RAISE EXCEPTION 'Empleado % no encontrado o dado de baja.', v_num;
   END IF;
 
+  -- Vincular el permiso a un marcaje firmado (v3) del mismo empleado en un dispositivo activo
+  v_reg_ref := CASE WHEN v_accion = 'FINALIZAR' THEN COALESCE(NULLIF(v_reg_fin, ''), v_reg_ini) ELSE v_reg_ini END;
+  IF v_reg_ref = '' THEN
+    RAISE EXCEPTION 'Falta la referencia del marcaje firmado (reg_inicio_uuid / reg_fin_uuid) para registrar el permiso.';
+  END IF;
+
+  SELECT btrim(COALESCE(r.equipo_id, '')) INTO v_equipo_reg
+  FROM public.registros r
+  WHERE r.evento_uuid = v_reg_ref
+    AND r.num_empleado = v_num
+    AND COALESCE(r.hash_ver, 0) = 3
+  LIMIT 1;
+
+  IF NOT FOUND OR v_equipo_reg = '' THEN
+    RAISE EXCEPTION 'El marcaje asociado al permiso no existe en registros v3 para el empleado %.', v_num;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public._ace_dispositivos d
+    WHERE d.equipo_id = v_equipo_reg
+      AND d.revocado_en IS NULL
+      AND (NULLIF(btrim(COALESCE(d.empresa, '')), '') IS NULL OR upper(btrim(d.empresa)) = v_cid)
+  ) THEN
+    RAISE EXCEPTION 'El dispositivo (%) no está autorizado o está revocado para la empresa %.', v_equipo_reg, v_cid;
+  END IF;
+
   BEGIN
     IF v_id_txt <> '' THEN v_id := v_id_txt::UUID; END IF;
   EXCEPTION WHEN others THEN
@@ -2140,10 +2188,12 @@ BEGIN
     FROM public._ace_permisos p
     WHERE p.empresa = v_cid
       AND p.num_empleado = v_num
+      AND btrim(COALESCE(p.hora_fin, '')) = ''
+      AND upper(COALESCE(p.estado, '')) <> 'RECHAZADO'
       AND (
         (v_id IS NOT NULL AND p.id = v_id)
         OR (v_reg_ini <> '' AND p.reg_inicio_uuid = v_reg_ini)
-        OR (v_fecha <> '' AND p.fecha = v_fecha AND btrim(p.hora_fin) = '')
+        OR (v_fecha <> '' AND p.fecha = v_fecha)
       )
     ORDER BY p.creado_utc DESC
     LIMIT 1;
@@ -2157,7 +2207,10 @@ BEGIN
       WHERE id = v_row.id
       RETURNING * INTO v_row;
 
-      RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+      RETURN jsonb_build_object(
+        'ok', true,
+        'permiso', to_jsonb(v_row) || jsonb_build_object('motivo', '', 'justificante', '', 'aprobado_por', '')
+      );
     END IF;
   END IF;
 
@@ -2190,14 +2243,14 @@ BEGIN
     RAISE EXCEPTION 'El concepto «%» requiere indicar motivo o referencia de justificante.', v_concepto.nombre;
   END IF;
 
-  -- Si existe permiso ya registrado para este reg_inicio_uuid, actualizar idempotentemente
+  -- Si existe permiso ya registrado para este reg_inicio_uuid, actualizar idempotentemente solo si sigue abierto
   IF v_reg_ini <> '' THEN
     SELECT * INTO v_row
     FROM public._ace_permisos p
-    WHERE p.empresa = v_cid AND p.reg_inicio_uuid = v_reg_ini
+    WHERE p.empresa = v_cid AND p.num_empleado = v_num AND p.reg_inicio_uuid = v_reg_ini
     LIMIT 1;
     IF FOUND THEN
-      IF v_hora_fin <> '' THEN
+      IF v_hora_fin <> '' AND btrim(COALESCE(v_row.hora_fin, '')) = '' AND upper(COALESCE(v_row.estado, '')) <> 'RECHAZADO' THEN
         UPDATE public._ace_permisos
         SET hora_fin = v_hora_fin,
             reg_fin_uuid = COALESCE(NULLIF(v_reg_fin, ''), reg_fin_uuid),
@@ -2206,7 +2259,10 @@ BEGIN
         WHERE id = v_row.id
         RETURNING * INTO v_row;
       END IF;
-      RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+      RETURN jsonb_build_object(
+        'ok', true,
+        'permiso', to_jsonb(v_row) || jsonb_build_object('motivo', '', 'justificante', '', 'aprobado_por', '')
+      );
     END IF;
   END IF;
 
@@ -2241,7 +2297,10 @@ BEGIN
     WHERE id = v_pre_id
     RETURNING * INTO v_row;
 
-    RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+    RETURN jsonb_build_object(
+      'ok', true,
+      'permiso', to_jsonb(v_row) || jsonb_build_object('motivo', '', 'justificante', '', 'aprobado_por', '')
+    );
   END IF;
 
   IF NOT v_concepto.requiere_aprobacion THEN
@@ -2280,7 +2339,10 @@ BEGIN
   )
   RETURNING * INTO v_row;
 
-  RETURN jsonb_build_object('ok', true, 'permiso', to_jsonb(v_row));
+  RETURN jsonb_build_object(
+    'ok', true,
+    'permiso', to_jsonb(v_row) || jsonb_build_object('motivo', '', 'justificante', '', 'aprobado_por', '')
+  );
 END;
 $$;
 

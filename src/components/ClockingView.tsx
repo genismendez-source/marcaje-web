@@ -23,6 +23,7 @@ import {
   separarClaveEmpleado,
 } from '../ace/shifts';
 import {
+  esHashClaveSeguro,
   formatFechaEs,
   formatHoraEs,
   tieneClaveAlmacenada,
@@ -288,6 +289,17 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
         detalle: esClaveJefe
           ? 'La conexión __JEFE__ no incluye claves de empleados ni permite fichar. Configura el cloud_secreto.json de la empresa (por ejemplo 002) en Nube y APK.'
           : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su clave en ACE Windows y vuelve a sincronizar.',
+      });
+      return {ok: false, key: ''};
+    }
+    if (!esHashClaveSeguro(empleadoActual.clave)) {
+      setClave('');
+      setDesbloqueadoKey(null);
+      setFeedback({
+        tipo: 'error',
+        titulo: 'Clave en formato antiguo no admitido',
+        detalle:
+          'Por seguridad ya no se admiten claves sin cifrar. Pide al administrador que actualice tu clave en Gestión → Empleados o en ACE Windows.',
       });
       return {ok: false, key: ''};
     }

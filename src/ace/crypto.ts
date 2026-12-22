@@ -240,32 +240,38 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export function esHashClaveSeguro(almacenado: string | undefined | null): boolean {
+  const stored = (almacenado || '').trim();
+  if (!stored.startsWith('pbkdf2$')) return false;
+  return stored.split('$').length === 4;
+}
+
 export function tieneClaveAlmacenada(almacenado: string | undefined | null): boolean {
   return Boolean(almacenado && almacenado.trim().length > 0);
 }
 
 function verificarContraAlmacenado(clave: string, stored: string): boolean {
-  if (stored.startsWith('pbkdf2$')) {
-    const parts = stored.split('$');
-    if (parts.length !== 4) return false;
-    const iter = Number(parts[1]);
-    if (!Number.isFinite(iter) || iter < 1 || iter > 5_000_000) return false;
-    try {
-      const salt = hexToBytes(parts[2]);
-      const expectedHex = parts[3].toLowerCase();
-      const dkLen = Math.max(16, expectedHex.length / 2);
-      const derived = pbkdf2(sha256, utf8ToBytes(clave), salt, {c: iter, dkLen});
-      return constantTimeEqual(bytesToHex(derived), expectedHex);
-    } catch {
-      return false;
-    }
+  if (!stored.startsWith('pbkdf2$')) {
+    return false;
   }
-  return constantTimeEqual(clave, stored);
+  const parts = stored.split('$');
+  if (parts.length !== 4) return false;
+  const iter = Number(parts[1]);
+  if (!Number.isFinite(iter) || iter < 1 || iter > 5_000_000) return false;
+  try {
+    const salt = hexToBytes(parts[2]);
+    const expectedHex = parts[3].toLowerCase();
+    const dkLen = Math.max(16, expectedHex.length / 2);
+    const derived = pbkdf2(sha256, utf8ToBytes(clave), salt, {c: iter, dkLen});
+    return constantTimeEqual(bytesToHex(derived), expectedHex);
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Verifies an employee password stored in ACE format:
- * "pbkdf2$<iter>$<salt_hex>$<hash_hex>" (PBKDF2-HMAC-SHA256) or legacy plaintext.
+ * Verifies an employee password stored exclusively in salted PBKDF2-HMAC-SHA256 format:
+ * "pbkdf2$<iter>$<salt_hex>$<hash_hex>". Legacy plaintext passwords are rejected.
  */
 export function verificarClaveEmpleado(clave: string, almacenado: string): boolean {
   const stored = (almacenado || '').trim();

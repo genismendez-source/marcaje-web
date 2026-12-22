@@ -13,7 +13,7 @@ import {
   resumenMensual,
   separarClaveEmpleado,
 } from '../ace/shifts';
-import {tieneClaveAlmacenada, verificarClaveEmpleado} from '../ace/crypto';
+import {esHashClaveSeguro, tieneClaveAlmacenada, verificarClaveEmpleado} from '../ace/crypto';
 import type {
   CloudConfig,
   CorreccionV3,
@@ -227,6 +227,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           ? 'La sesión está conectada con __JEFE__ (solo lectura), que no descarga contraseñas de empleados. Para acceso de trabajador, configura el cloud_secreto.json de su empresa en Nube y APK.'
           : 'Este empleado no tiene clave sincronizada en Supabase. Revisa su contraseña en Gestión o ACE PC y sincroniza.',
       );
+      return;
+    }
+    if (!esHashClaveSeguro(emp.clave)) {
+      setErrorAuth(
+        'Por seguridad ya no se admiten claves sin cifrar. Pide al administrador que actualice tu clave en Gestión → Empleados o en ACE Windows.',
+      );
+      setClaveInput('');
       return;
     }
     if (!verificarClaveEmpleado(claveInput, emp.clave)) {

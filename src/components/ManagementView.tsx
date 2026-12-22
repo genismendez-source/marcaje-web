@@ -3988,6 +3988,32 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     <ShieldCheck className="w-4 h-4" />
                     <span>Copiar parche seguridad v4.2</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const resp = await fetch(`${import.meta.env.BASE_URL}supabase_seguridad_v4_3.sql`, {
+                          cache: 'no-store',
+                        });
+                        if (!resp.ok) throw new Error('No se pudo cargar el parche SQL v4.3.');
+                        const txt = await resp.text();
+                        await copiarTextoSeguro(txt);
+                        setAvisoGlobal({
+                          tipo: 'ok',
+                          texto: 'Parche seguridad v4.3 (RGPD y permisos) copiado. Pégalo en Supabase → SQL Editor y pulsa Run.',
+                        });
+                      } catch (err) {
+                        setAvisoGlobal({
+                          tipo: 'error',
+                          texto: err instanceof Error ? err.message : 'No se pudo copiar el parche SQL v4.3.',
+                        });
+                      }
+                    }}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Copiar parche seguridad v4.3 (RGPD)</span>
+                  </button>
                 </div>
 
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
