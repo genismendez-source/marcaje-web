@@ -1399,21 +1399,32 @@ def hash_clave(clave):
 
 
 def es_hash_clave(valor):
-    return isinstance(valor, str) and valor.startswith("pbkdf2$")
+    if not isinstance(valor, str) or not valor.startswith("pbkdf2$"):
+        return False
+    partes = valor.split("$")
+    if len(partes) != 4:
+        return False
+    _, it, sal, h = partes
+    try:
+        iter_n = int(it)
+        if iter_n < 1 or iter_n > 5_000_000:
+            return False
+        bytes.fromhex(sal)
+        bytes.fromhex(h)
+        return len(sal) >= 16 and len(h) >= 32
+    except (ValueError, TypeError):
+        return False
 
 
 def verificar_clave(clave, almacenado):
-    if not almacenado:
+    if not almacenado or not es_hash_clave(almacenado):
         return False
-    if es_hash_clave(almacenado):
-        try:
-            _, it, sal, h = almacenado.split("$")
-            calc = hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), bytes.fromhex(sal), int(it))
-            return hmac.compare_digest(calc.hex(), h)
-        except (ValueError, TypeError):
-            return False
-    # Formato antiguo (texto plano): solo para poder migrarlo
-    return hmac.compare_digest(clave.encode("utf-8"), str(almacenado).encode("utf-8"))
+    try:
+        _, it, sal, h = almacenado.split("$")
+        calc = hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), bytes.fromhex(sal), int(it))
+        return hmac.compare_digest(calc.hex(), h.lower())
+    except (ValueError, TypeError):
+        return False
 
 
 # --- PERSISTENCIA DE BLOQUEOS EN SQLITE ---
@@ -1498,10 +1509,12 @@ def registrar_auditoria(usuario, accion, detalle):
 
 
 def comprobar_clave_empleado(num, clave):
-    """Devuelve 'ok', 'mal', 'bloqueado' o 'sin_clave'."""
+    """Devuelve 'ok', 'mal', 'bloqueado', 'sin_clave' o 'formato_inseguro'."""
     emp = empleados_db.get(num)
     if not emp or not emp.get("clave"):
         return "sin_clave"
+    if not es_hash_clave(emp["clave"]):
+        return "formato_inseguro"
     bloq, _ = _bloqueado(("emp", num))
     if bloq:
         return "bloqueado"
@@ -1530,8 +1543,8 @@ def admin_configurado():
 
 def clave_admin_valida_formato(clave):
     debiles = {"1234", "12345678", "password", "admin", "administrador", "contraseña", "00000000", "11111111"}
-    if len(clave) < 8:
-        return "La contraseña de administrador debe tener al menos 8 caracteres."
+    if len(clave) < 12:
+        return "La contraseña de administrador debe tener al menos 12 caracteres."
     if clave.lower() in debiles:
         return "Esa contraseña es demasiado débil."
     return ""
@@ -5636,7 +5649,7 @@ def asegurar_admin():
         return
     messagebox.showinfo(
         "Configuración inicial",
-        "No hay contraseña de administrador.\nCree ahora una contraseña segura (mínimo 8 caracteres).\n"
+        "No hay contraseña de administrador.\nCree ahora una contraseña segura (mínimo 12 caracteres).\n"
         "Guárdela en lugar seguro: sin ella no se podrán gestionar empleados ni consultar registros.",
         parent=ventana)
     while True:
@@ -5689,7 +5702,12 @@ def validar_autenticacion_empleado(num_emp):
     res = comprobar_clave_empleado(num_emp, clave)
     if res == "ok":
         return True
-    if res == "bloqueado":
+    if res == "formato_inseguro":
+        messagebox.showerror(
+            "Clave antigua no admitida",
+            "Por seguridad, la clave de este empleado no está en formato cifrado (pbkdf2).\n"
+            "Solicite al administrador que la actualice antes de fichar.")
+    elif res == "bloqueado":
         _, resto = _bloqueado(("emp", num_emp))
         messagebox.showerror("Acceso bloqueado",
                              f"Demasiados intentos fallidos para este empleado.\nEspere {resto} s o avise al administrador.")
@@ -7177,27 +7195,13 @@ def abrir_gestor_empleados():
                 return None
 
         if not est.get("empresa_admin_configurado"):
-            clave_nueva = pedir_admin_dialogo(
-                padre,
-                f"Alta inicial de administrador nube para la empresa {EMPRESA_BASE} (mín. 6 caracteres):",
+            messagebox.showwarning(
+                "Administrador no configurado",
+                f"La empresa {EMPRESA_BASE} aún no tiene administrador en la nube.\n"
+                "Por seguridad, el alta inicial debe realizarla el superadministrador (__SUPER__).",
+                parent=padre,
             )
-            if clave_nueva is None:
-                return None
-            clave_nueva = clave_nueva.strip()
-            if len(clave_nueva) < 6:
-                messagebox.showwarning("Contraseña corta", "La contraseña debe tener al menos 6 caracteres.", parent=padre)
-                return None
-            try:
-                res = nube_ace.admin_bootstrap_empresa(clave_nueva)
-                _cloud_admin_session = {
-                    "clave": clave_nueva,
-                    "rol": res.get("rol") or "EMPRESA",
-                    "empresa_alcance": res.get("empresa") or EMPRESA_BASE,
-                }
-                return _cloud_admin_session
-            except Exception as e:
-                messagebox.showerror("No se pudo activar administrador", nube_ace.extraer_mensaje_error(e), parent=padre)
-                return None
+            return None
 
         clave_admin = pedir_admin_dialogo(
             padre,
@@ -7742,7 +7746,7 @@ def abrir_gestor_empleados():
     def cambiar_pwd_admin():
         if not pedir_admin(vent_admin, "Confirma la contraseña de administrador actual:", forzar=True):
             return
-        p1 = pedir_admin_dialogo(vent_admin, "Nueva contraseña de Administrador (mín. 8):")
+        p1 = pedir_admin_dialogo(vent_admin, "Nueva contraseña de Administrador (mín. 12):")
         if p1 is None:
             return
         err = clave_admin_valida_formato(p1)

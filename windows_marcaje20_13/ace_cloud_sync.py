@@ -32,9 +32,7 @@ class ConectorNubeACE:
         host = (p.hostname or "").lower()
         if p.scheme != "https" or not host or p.username or p.password:
             return False
-        if cls.SUPABASE_HOST_FIJO:
-            return host == cls.SUPABASE_HOST_FIJO.strip().lower()
-        return host.endswith(".supabase.co") and host != ".supabase.co"
+        return host == cls.SUPABASE_HOST_FIJO.strip().lower()
 
     def __init__(self, archivo_bd_local, url_info_github=""):
         self.archivo_bd = archivo_bd_local
@@ -561,11 +559,10 @@ class ConectorNubeACE:
             raise
 
     def admin_bootstrap_empresa(self, admin_clave_nueva):
-        return self._rpc(
-            "ace_admin_bootstrap_empresa",
-            {"p_admin_clave_nueva": str(admin_clave_nueva or "")},
-            timeout=15.0,
-        ) or {}
+        raise RuntimeError(
+            "El alta inicial de administrador de empresa está deshabilitada por seguridad. "
+            "Debe crearla el superadministrador (__SUPER__)."
+        )
 
     def admin_verificar(self, admin_clave):
         return self._rpc(
