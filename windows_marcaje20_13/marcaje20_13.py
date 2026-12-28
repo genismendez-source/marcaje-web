@@ -62,7 +62,7 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         host = (p.hostname or "").lower()
         if p.scheme != "https" or p.username or p.password:
             raise urllib.error.URLError("Seguridad: Redirección no HTTPS o con credenciales bloqueada.")
-        _DOMINIOS_PERMITIDOS = ("github.com", ".github.com", ".githubusercontent.com", ".supabase.co")
+        _DOMINIOS_PERMITIDOS = ("github.com", ".github.com", ".githubusercontent.com", "zjpyafuyuccwnukhcmlk.supabase.co")
         permitido = any(host == dom if not dom.startswith(".") else host.endswith(dom) for dom in _DOMINIOS_PERMITIDOS)
         if not permitido:
             raise urllib.error.URLError(f"Seguridad: Dominio no autorizado en redirección ({host})")
