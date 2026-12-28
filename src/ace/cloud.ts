@@ -280,17 +280,41 @@ export async function listarDispositivosV3(cfg: CloudConfig): Promise<{
   dispositivos: DispositivoNube[];
   aprobados: string[];
 }> {
-  const info =
-    (await llamarRpc<{dispositivos?: DispositivoNube[]; aprobados?: string[]} | null>(
-      cfg,
-      'ace_v3_listar_dispositivos',
-      {},
-      20_000,
-    )) || {};
-  return {
-    dispositivos: Array.isArray(info.dispositivos) ? info.dispositivos : [],
-    aprobados: Array.isArray(info.aprobados) ? info.aprobados : [],
-  };
+  const raw = await llamarRpc<
+    | {dispositivos?: Array<Record<string, unknown>>; aprobados?: Array<unknown>}
+    | Array<Record<string, unknown>>
+    | null
+  >(cfg, 'ace_v3_listar_dispositivos', {}, 20_000);
+
+  const listaDispRaw = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.dispositivos)
+      ? raw.dispositivos
+      : [];
+
+  const dispositivos: DispositivoNube[] = listaDispRaw
+    .map((d) => ({
+      equipo_id: String(d.equipo_id ?? '').trim(),
+      empresa: d.empresa ? String(d.empresa).trim() : undefined,
+      clave_publica: String(d.clave_publica ?? '').trim().toLowerCase(),
+      tipo: String(d.tipo ?? 'MOVIL').trim().toUpperCase(),
+      nombre: String(d.nombre ?? '').trim(),
+      revocado_en: d.revocado_en ? String(d.revocado_en).trim() : null,
+    }))
+    .filter((d) => d.equipo_id.length > 0);
+
+  const aprobRaw = !Array.isArray(raw) && Array.isArray(raw?.aprobados) ? raw.aprobados : [];
+  const aprobados: string[] = aprobRaw
+    .map((item) => {
+      if (typeof item === 'string') return item.trim();
+      if (item && typeof item === 'object' && 'equipo_id' in item) {
+        return String((item as Record<string, unknown>).equipo_id ?? '').trim();
+      }
+      return '';
+    })
+    .filter((id) => id.length > 0);
+
+  return {dispositivos, aprobados};
 }
 
 export function normalizarRegistroRemoto(r: Record<string, unknown>): RegistroV3 | null {

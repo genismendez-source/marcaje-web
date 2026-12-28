@@ -635,7 +635,7 @@ export const ClockingView: React.FC<ClockingViewProps> = ({
                       : ultimoErrorSubida
                         ? `Servidor: ${ultimoErrorSubida}`
                         : !dispositivoEnrolado
-                          ? 'Los fichajes quedan guardados y firmados en este dispositivo, pero no aparecerán en ACE Windows hasta enrolar este equipo como tipo MOVIL en _ace_dispositivos.'
+                          ? `Los fichajes quedan guardados y firmados en este dispositivo, pero no aparecerán en ACE Windows hasta enrolar este equipo como tipo MOVIL en _ace_dispositivos.${equipoId ? ` (ID actual: ${equipoId})` : ''}`
                           : 'Este terminal ya figura autorizado. Pulsa «Reintentar subida» para enviar ahora los marcajes pendientes a Supabase.'}
                 </p>
               </div>

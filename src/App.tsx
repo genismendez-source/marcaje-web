@@ -205,15 +205,24 @@ export default function App() {
     setTab('fichar');
   }, []);
 
-  const dispositivoRemoto = useMemo(
-    () => dispositivos.find((d) => d.equipo_id === identidad.equipo_id) ?? null,
-    [dispositivos, identidad.equipo_id],
-  );
+  const dispositivoRemoto = useMemo(() => {
+    const idNorm = identidad.equipo_id.trim().toUpperCase();
+    const pubNorm = identidad.clave_publica_hex.trim().toLowerCase();
+    return (
+      dispositivos.find((d) => d.equipo_id.trim().toUpperCase() === idNorm) ??
+      (pubNorm
+        ? dispositivos.find((d) => d.clave_publica.trim().toLowerCase() === pubNorm)
+        : undefined) ??
+      null
+    );
+  }, [dispositivos, identidad.equipo_id, identidad.clave_publica_hex]);
 
-  const dispositivoEnrolado = Boolean(
-    (dispositivoRemoto && !dispositivoRemoto.revocado_en) ||
-      (!dispositivoRemoto?.revocado_en && aprobados.includes(identidad.equipo_id)),
-  );
+  const dispositivoEnrolado = useMemo(() => {
+    if (dispositivoRemoto?.revocado_en) return false;
+    if (dispositivoRemoto) return true;
+    const idNorm = identidad.equipo_id.trim().toUpperCase();
+    return aprobados.some((id) => id.trim().toUpperCase() === idNorm);
+  }, [dispositivoRemoto, aprobados, identidad.equipo_id]);
 
   const pendientesSubir = useMemo(
     () =>
@@ -299,7 +308,7 @@ export default function App() {
         guardarDispositivos(panel.dispositivos);
         const aprobPanel = panel.dispositivos
           .filter((d) => !d.revocado_en)
-          .map((d) => d.equipo_id);
+          .map((d) => d.equipo_id.trim());
         setAprobados(aprobPanel);
         guardarAprobados(aprobPanel);
         setFestivos(panel.festivos);
@@ -615,14 +624,28 @@ export default function App() {
         guardarRegistros(mergedRegs);
         setCorrecciones(mergedCors);
         guardarCorrecciones(mergedCors);
-        setDispositivos(dispInfo.dispositivos);
-        guardarDispositivos(dispInfo.dispositivos);
+        const dispPrevios = cargarDispositivos();
+        const aprobPrevios = cargarAprobados();
+        const dispRemotosOk = dispInfo.dispositivos.length > 0;
+        const dispFinales = dispRemotosOk ? dispInfo.dispositivos : dispPrevios;
+        setDispositivos(dispFinales);
+        guardarDispositivos(dispFinales);
+
+        const idNormProp = identidad.equipo_id.trim().toUpperCase();
+        const pubNormProp = identidad.clave_publica_hex.trim().toLowerCase();
+        const revocadoEnNube = dispInfo.dispositivos.some(
+          (d) =>
+            Boolean(d.revocado_en) &&
+            (d.equipo_id.trim().toUpperCase() === idNormProp ||
+              (pubNormProp && d.clave_publica.trim().toLowerCase() === pubNormProp)),
+        );
         const aprobMerged = Array.from(
           new Set([
-            ...dispInfo.aprobados,
-            ...dispInfo.dispositivos.filter((d) => !d.revocado_en).map((d) => d.equipo_id),
+            ...aprobPrevios.map((x) => x.trim()),
+            ...dispInfo.aprobados.map((x) => x.trim()),
+            ...dispFinales.filter((d) => !d.revocado_en).map((d) => d.equipo_id.trim()),
           ]),
-        );
+        ).filter((x) => x.length > 0 && !(revocadoEnNube && x.toUpperCase() === idNormProp));
         setAprobados(aprobMerged);
         guardarAprobados(aprobMerged);
         setCursors(nextCursors);
@@ -647,7 +670,7 @@ export default function App() {
         }
       }
     },
-    [identidad.equipo_id],
+    [identidad.equipo_id, identidad.clave_publica_hex],
   );
 
   useEffect(() => {
