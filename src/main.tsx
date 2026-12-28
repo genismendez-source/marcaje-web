@@ -12,9 +12,14 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     }
   });
   const checkUpdate = () => {
+    if (import.meta.env.DEV || !navigator.onLine) return;
     navigator.serviceWorker
       .getRegistrations()
-      .then((regs) => regs.forEach((r) => void r.update()))
+      .then((regs) => {
+        for (const r of regs) {
+          r.update().catch(() => {});
+        }
+      })
       .catch(() => {});
   };
   window.addEventListener('load', checkUpdate);

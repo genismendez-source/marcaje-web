@@ -22,6 +22,7 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
+import {descargarZipEstatico} from '../ace/download';
 import {
   adminEliminarConcepto,
   adminEliminarFestivo,
@@ -1576,6 +1577,17 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
       URL.revokeObjectURL(url);
     } catch {
       setAvisoGlobal({tipo: 'error', texto: 'No se pudo descargar supabase_admin_v4.sql.'});
+    }
+  };
+
+  const handleDescargarWindows = async () => {
+    try {
+      await descargarZipEstatico('marcaje20_13_1.zip');
+    } catch (err) {
+      setAvisoGlobal({
+        tipo: 'error',
+        texto: err instanceof Error ? err.message : 'No se pudo descargar marcaje20_13_1.zip.',
+      });
     }
   };
 
@@ -3961,14 +3973,14 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                     <Download className="w-4 h-4" />
                     <span>Descargar .sql</span>
                   </button>
-                  <a
-                    href={`${import.meta.env.BASE_URL}marcaje20_13.zip`}
-                    download="marcaje20_13.zip"
-                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  <button
+                    type="button"
+                    onClick={() => void handleDescargarWindows()}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Descargar Windows (marcaje20_13.zip)</span>
-                  </a>
+                    <span>Descargar Windows (marcaje20_13_1.zip)</span>
+                  </button>
                   <button
                     type="button"
                     onClick={async () => {

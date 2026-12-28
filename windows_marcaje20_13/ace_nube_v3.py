@@ -159,16 +159,49 @@ def refrescar_dispositivos(nube, conn: sqlite3.Connection) -> bool:
     preparar(conn)
     if nube is None or not getattr(nube, "activo", False):
         return False
-    info = nube._rpc("ace_v3_listar_dispositivos", {}, timeout=15.0) or {}
-    conn.execute("DELETE FROM nube_v3_dispositivos")
-    for d in info.get("dispositivos", []):
-        tipo_norm = str(d.get("tipo") or "PC").strip().upper() or "PC"
-        conn.execute("INSERT OR REPLACE INTO nube_v3_dispositivos VALUES (?,?,?,?,?,?)",
-                     (d["equipo_id"], d.get("empresa"), d["clave_publica"], tipo_norm,
-                      d.get("nombre", ""), d.get("revocado_en")))
-    conn.execute("DELETE FROM nube_v3_aprobados")
-    for u in info.get("aprobados", []):
-        conn.execute("INSERT OR IGNORE INTO nube_v3_aprobados VALUES (?)", (u,))
+    info = nube._rpc("ace_v3_listar_dispositivos", {}, timeout=15.0)
+    if info is None:
+        return False
+    raw_disp = info if isinstance(info, list) else (info.get("dispositivos") if isinstance(info, dict) else None)
+    dispositivos_validos = []
+    if isinstance(raw_disp, list):
+        for d in raw_disp:
+            if not isinstance(d, dict):
+                continue
+            eq_id = str(d.get("equipo_id") or "").strip()
+            pub_hex = str(d.get("clave_publica") or "").strip().lower()
+            if not eq_id or not pub_hex:
+                continue
+            empresa_raw = d.get("empresa")
+            empresa = str(empresa_raw).strip() if empresa_raw is not None and str(empresa_raw).strip() else None
+            tipo_norm = str(d.get("tipo") or "PC").strip().upper() or "PC"
+            nombre = str(d.get("nombre") or "").strip()
+            rev_raw = d.get("revocado_en")
+            revocado_en = str(rev_raw).strip() if rev_raw else None
+            dispositivos_validos.append((eq_id, empresa, pub_hex, tipo_norm, nombre, revocado_en))
+
+    if dispositivos_validos:
+        conn.execute("DELETE FROM nube_v3_dispositivos")
+        for fila in dispositivos_validos:
+            conn.execute("INSERT OR REPLACE INTO nube_v3_dispositivos VALUES (?,?,?,?,?,?)", fila)
+
+    raw_aprob = info.get("aprobados") if isinstance(info, dict) else None
+    if isinstance(raw_aprob, list):
+        aprob_validos = []
+        for item in raw_aprob:
+            if isinstance(item, str):
+                val = item.strip()
+            elif isinstance(item, dict):
+                val = str(item.get("evento_uuid") or item.get("equipo_id") or "").strip()
+            else:
+                val = ""
+            if val:
+                aprob_validos.append(val)
+        if aprob_validos or dispositivos_validos:
+            conn.execute("DELETE FROM nube_v3_aprobados")
+            for u in aprob_validos:
+                conn.execute("INSERT OR IGNORE INTO nube_v3_aprobados VALUES (?)", (u,))
+
     conn.commit()
     return True
 

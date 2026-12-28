@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {generarZipProyectoAndroid16} from '../ace/android16Project';
 import {descubrirDesdeGithub} from '../ace/cloud';
+import {descargarZipEstatico} from '../ace/download';
 import {codigoEnrolamiento, generarHashPinAdmin, verificarRegistroV3} from '../ace/crypto';
 import type {
   CloudConfig,
@@ -265,6 +266,17 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
       URL.revokeObjectURL(dlUrl);
     } finally {
       setGenerandoApk(false);
+    }
+  };
+
+  const handleDescargarWindows = async () => {
+    setEstadoAccion('');
+    try {
+      await descargarZipEstatico('marcaje20_13_1.zip');
+    } catch (err) {
+      setEstadoAccion(
+        err instanceof Error ? err.message : 'No se pudo descargar marcaje20_13_1.zip.',
+      );
     }
   };
 
@@ -687,14 +699,14 @@ export const CloudAndApkView: React.FC<CloudAndApkViewProps> = ({
               </span>
             </button>
 
-            <a
-              href={`${import.meta.env.BASE_URL}marcaje20_13.zip`}
-              download="marcaje20_13.zip"
-              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-slate-50 transition-all"
+            <button
+              type="button"
+              onClick={() => void handleDescargarWindows()}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-900 hover:bg-slate-50 active:scale-[0.99] transition-all cursor-pointer"
             >
               <Download className="w-4 h-4 shrink-0" />
-              <span>Descargar actualización Windows (marcaje20_13.zip)</span>
-            </a>
+              <span>Descargar actualización Windows (marcaje20_13_1.zip)</span>
+            </button>
           </div>
         </section>
 
